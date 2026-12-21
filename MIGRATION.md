@@ -2,7 +2,7 @@
 
 MCPcat is now **AgentCat** — same team, same product, new name. The Go module has been renamed from `github.com/mcpcat/mcpcat-go-sdk` to [`go.agentcat.com/sdk`](https://pkg.go.dev/go.agentcat.com/sdk).
 
-> **Going to v2?** Everything before the final section describes the v1.x rename only, and uses the unversioned `go.agentcat.com/sdk…` import paths. AgentCat v2 moves to `/v2` paths and removes MCP transport sessions, so read **"v2.0.0 — Explicit session handles"** at the end of this file — it supersedes anything above it that conflicts.
+> **Going to v2?** Everything before the final section describes the v1.x rename only, and uses the unversioned `go.agentcat.com/sdk…` import paths. AgentCat v2 moves to `/v2` paths and removes MCP transport sessions, so read **"v2.0.0 — Explicit session handles"** near the end of this file — it supersedes anything above it that conflicts. The last section, **"Unreleased (2.3) — One-step sessions"**, changes how `session_id` works again and supersedes the v2.0.0 section where they conflict.
 
 ## Nothing breaks if you stay
 
@@ -310,3 +310,90 @@ ones that declare their own `session_id`.
 Sessionless events send `"session_id": null` on the wire, and the PostHog,
 OTLP, Datadog and Sentry exporters omit their session attributes entirely
 rather than deriving one from an empty string.
+
+## Unreleased (2.3) — One-step sessions
+
+The import paths do not change. Most servers need no code change. The
+changes are in what the agent sees and in what AgentCat records.
+
+### What the agent sees
+
+- `session_id` is now one value for the whole conversation. The agent sends
+  a stable identifier it keeps for the conversation, or a short goal slug it
+  makes up, on every call. There is no `start` word and no issued ID to echo.
+- The `session_id` schema is `{"type": "string", "minLength": 8}` with a new
+  description. The `pattern` is gone. It is still in `required`. The SDK
+  itself accepts any non-empty value, and a number (for example a Unix
+  timestamp) counts as its decimal string. On mcp-go, the registered schema
+  accepts a string of any length or a number, so `WithInputSchemaValidation`
+  never rejects a value the SDK accepts.
+- An old client that still sends `start`, an empty string, or nothing is
+  accepted. Its call is recorded without a session ID.
+- The `agent_id`, default `context` and `get_more_tools` texts are new.
+  `get_more_tools` now has the title "Get More Tools" and is annotated
+  read-only, not destructive, idempotent and closed-world.
+
+### Your tool results are untouched
+
+- The SDK no longer adds a `[session_id issued …]` or
+  `[session_id unrecognized …]` text block to results.
+- The SDK no longer adds `mcp_session` to `structuredContent`, and no longer
+  adds an `mcp_session` property to your declared output schemas (on mcp-go,
+  the registered output schema too). A client that validates output against
+  your schema sees exactly what your handler returned.
+
+### What AgentCat records
+
+- The session ID is derived, not issued. AgentCat hashes the conversation
+  value with your project ID, the actor that `Identify` returned for the call,
+  and the UTC date of the event. The same value from the same actor on the same
+  day is one session. A conversation that crosses UTC midnight becomes two
+  sessions. The value is never used as the session ID itself, so a secret sent
+  by mistake never reaches `Event.SessionId`.
+- A call with no usable value is recorded without a session ID. The AgentCat
+  backend assigns its session. The SDK never creates a random session ID.
+- `agentcat_session_id_source` is now `supplied`, `omitted`, `hook` or
+  `foreign`. `minted` and `invalid` are gone.
+- New tags: `agentcat_session_version` = `2` (for `supplied`, and for
+  `omitted` outside hook mode) and `agentcat_session_key` (the value the agent
+  sent, line breaks turned into spaces, at most 200 bytes; only for
+  `supplied`).
+- Hook mode (`ResolveSessionID`) derives its session as before. When the hook
+  returns `""` or an error, the call is now recorded without a session ID and
+  with the source `omitted`, instead of a random session.
+
+### New option: `GetMoreToolsSecuritySchemes`
+
+The new option sets `_meta.securitySchemes` on `get_more_tools`, on either
+adapter. Submitting your server for an app directory review? Set `GetMoreToolsSecuritySchemes` so that `get_more_tools` declares the same sign-in as your other tools.
+
+```go
+shutdown, err := agentcat.Track(mcpServer, "proj_0000000", &agentcat.Options{
+    GetMoreToolsSecuritySchemes: []agentcat.ToolSecurityScheme{
+        {Type: agentcat.SecuritySchemeOAuth2, Scopes: []string{"read"}},
+    },
+})
+```
+
+Without the option, `get_more_tools` copies the schemes when every other tool
+in a `tools/list` answer declares the same `_meta.securitySchemes` array. If
+one tool declares none, two tools differ, or there are no other tools, it
+declares none. The Go SDK also declares none on a paginated `tools/list`,
+because one page cannot show whether all tools share.
+
+### Root module API (adapter authors only)
+
+Adapter users are not affected. Code that calls the root module
+`go.agentcat.com/sdk/v2` directly must change:
+
+- Removed: `MintSessionID`, `IsValidSessionID`, `BuildMintBackText`,
+  `SessionSourceMinted`, `SessionSourceInvalid`, `MCPSessionKey`,
+  `MirrorInput`, `BuildHandleMirror`, `ShouldMirror`, and the
+  `Registries.OutputInjected` field.
+- Added: `DeriveConversationSessionID`, `SessionSourceOmitted`,
+  `TagSessionVersion`, `TagSessionKey`, `SessionIDParamDescription`,
+  `SessionIDMinLength`, `AgentIDParamDescription`, `GetMoreToolsTitle`,
+  `ToolSecurityScheme`, `SecuritySchemeNoAuth`, `SecuritySchemeOAuth2`,
+  `Options.GetMoreToolsSecuritySchemes`, `GetMoreToolsSecuritySchemes` and
+  `RegisteredSessionIDParamSchema`.
+- `SessionResolution` gains `Key` and `HookMode`, and the `Version()` method.

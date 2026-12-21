@@ -3,7 +3,8 @@
 // This shows the simplest possible AgentCat setup — just call Track() and defer
 // shutdown. Every tool call is captured automatically, and AgentCat correlates
 // the calls belonging to one session through the session_id parameter it adds to each
-// tool schema and mints back to the agent on its first call.
+// tool schema: the agent sends one conversation value on every call, and
+// AgentCat derives the session ID from it.
 //
 // Usage:
 //

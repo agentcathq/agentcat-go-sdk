@@ -55,7 +55,7 @@ if err != nil { log.Fatal(err) }
 defer shutdown(context.Background())
 ```
 
-Every tool call is captured automatically. MCP 2026-07-28 has no protocol sessions, so AgentCat correlates the calls belonging to one task through an explicit `session_id` parameter it adds to each tool schema, mints back to the agent on its first call, and strips out again before your handler runs.
+Every tool call is captured automatically. MCP 2026-07-28 has no protocol sessions, so AgentCat correlates the calls belonging to one task through an explicit `session_id` parameter it adds to each tool schema and strips out again before your handler runs.
 
 ### Advanced
 
@@ -79,7 +79,7 @@ The mcp-go example additionally shows hook composition: register your own hooks 
 
 - module-level state (publisher, logger, diagnostics) initializes once no matter how many servers you track, and per-server registry entries are released when the server becomes unreachable — a per-request factory does not leak;
 - correlation survives the hop, because the `session_id` handle travels on the wire rather than in server memory;
-- **rebuild on demand** works: a stateless client can send `tools/call` to an instance that never served a `tools/list`, and AgentCat rebuilds its injection registries from that server's own tool list on the first call, so arguments are still stripped and the mint-back still reaches the agent;
+- **rebuild on demand** works: a stateless client can send `tools/call` to an instance that never served a `tools/list`, and AgentCat rebuilds its injection registries from that server's own tool list on the first call, so arguments are still stripped;
 - shutdown is process-wide: the per-server function `Track()` returns is ignored in the factory, and `agentcat.Shutdown(ctx)` drains the queue once at exit.
 
 ## Configuration
