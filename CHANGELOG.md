@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-21
+
 Sessions now take one step, and AgentCat no longer changes your tool results.
 
 ### Behavior changes
@@ -178,7 +180,8 @@ has the details.
 The [GitHub releases](https://github.com/agentcathq/agentcat-go-sdk/releases) have the notes of
 the versions before 1.0.0.
 
-[Unreleased]: https://github.com/agentcathq/agentcat-go-sdk/compare/v2.2.1...HEAD
+[Unreleased]: https://github.com/agentcathq/agentcat-go-sdk/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/agentcathq/agentcat-go-sdk/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/agentcathq/agentcat-go-sdk/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/agentcathq/agentcat-go-sdk/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/agentcathq/agentcat-go-sdk/compare/v2.0.0...v2.1.0
