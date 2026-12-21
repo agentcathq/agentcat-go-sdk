@@ -97,8 +97,7 @@ func main() {
 	//     instance without a tools/list ever reaching it. When that happens
 	//     AgentCat rebuilds its injection registries from the server's own tool
 	//     list on the first call, so injected arguments are still stripped
-	//     before your handler sees them and the minted session_id still reaches
-	//     the agent.
+	//     before your handler sees them.
 	//
 	// Track returns a per-server shutdown function. Ignore it here — the
 	// publisher is process-wide, so drain it once at exit instead (below).

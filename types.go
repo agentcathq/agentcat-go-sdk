@@ -30,6 +30,10 @@ type (
 	// ExporterConfig configures one telemetry exporter.
 	ExporterConfig = core.ExporterConfig
 
+	// ToolSecurityScheme is one entry of a tool's `_meta.securitySchemes`;
+	// see Options.GetMoreToolsSecuritySchemes.
+	ToolSecurityScheme = core.ToolSecurityScheme
+
 	// Event is a published event, as the RedactEvent hook sees it.
 	Event = core.Event
 
@@ -78,9 +82,11 @@ const (
 	ParamAgentID   = constants.ParamAgentID
 	ParamContext   = constants.ParamContext
 
-	// MCPSessionKey is the structuredContent member carrying the handle
-	// mirror, and the property declared on extended output schemas.
-	MCPSessionKey = constants.MCPSessionKey
+	// SessionIDParamDescription, SessionIDMinLength and AgentIDParamDescription
+	// describe the injected session_id and agent_id properties.
+	SessionIDParamDescription = constants.SessionIDParamDescription
+	SessionIDMinLength        = constants.SessionIDMinLength
+	AgentIDParamDescription   = constants.AgentIDParamDescription
 
 	// MetaClientInfoKey and MetaProtocolVersionKey are the reserved _meta keys
 	// a 2026-07-28 client stamps on every request.
@@ -90,6 +96,8 @@ const (
 	// The SDK-owned event tags. These are set on every published event and
 	// are exempt from the customer tag cap.
 	TagSessionSource   = constants.TagSessionSource
+	TagSessionVersion  = constants.TagSessionVersion
+	TagSessionKey      = constants.TagSessionKey
 	TagAgentID         = constants.TagAgentID
 	TagAgentSource     = constants.TagAgentSource
 	TagProtocolVersion = constants.TagProtocolVersion
@@ -100,8 +108,13 @@ const (
 	MRTRInputRequired = constants.MRTRInputRequired
 	MRTRContinuation  = constants.MRTRContinuation
 
+	// Security scheme types for ToolSecurityScheme.Type.
+	SecuritySchemeNoAuth = core.SecuritySchemeNoAuth
+	SecuritySchemeOAuth2 = core.SecuritySchemeOAuth2
+
 	// The optional get_more_tools tool's name and agent-facing copy.
 	GetMoreToolsName               = constants.GetMoreToolsName
+	GetMoreToolsTitle              = constants.GetMoreToolsTitle
 	GetMoreToolsDescription        = constants.GetMoreToolsDescription
 	GetMoreToolsContextDescription = constants.GetMoreToolsContextDescription
 	GetMoreToolsResponseText       = constants.GetMoreToolsResponseText
@@ -123,9 +136,9 @@ type (
 	InjectConfig = inject.Config
 
 	// Registries record exactly what the engine injected per tool. They drive
-	// argument stripping (StripToolArguments) and the mirror gate
-	// (ShouldMirror), so an adapter must keep them alive for every tool that
-	// has ever been listed — see AgentCatInstance.MergeRegistries.
+	// argument stripping (StripToolArguments) and session_id ownership
+	// (SessionParamIsOurs), so an adapter must keep them alive for every tool
+	// that has ever been listed — see AgentCatInstance.MergeRegistries.
 	Registries = inject.Registries
 )
 
@@ -197,9 +210,6 @@ func ReportSessionParamCollisions(instance *AgentCatInstance, reg *Registries) {
 // (declared here because mcpcat.go does not import internal/inject).
 var injectSessionParamIsOurs = inject.SessionParamIsOurs
 
-// MirrorInput describes what the structured mirror may name for one call.
-type MirrorInput = inject.MirrorInput
-
 // StripToolArguments returns a COPY of args with only the parameters the
 // registries say this SDK injected for this tool removed. The customer's
 // request object is never mutated, and the raw arguments still go on the
@@ -209,14 +219,29 @@ func StripToolArguments(toolName string, args map[string]any, reg *Registries) m
 	return inject.Strip(toolName, args, reg)
 }
 
-// BuildHandleMirror assembles the mcp_session value mirrored into a
-// response's structuredContent. Returns nil when there is nothing the agent
-// could echo back.
-func BuildHandleMirror(in MirrorInput) map[string]any { return inject.BuildMirror(in) }
+// RegisteredSessionIDParamSchema is the session_id property an adapter
+// declares on its library's own registered input schema, where the server
+// validates arguments before AgentCat can strip them. It accepts any string
+// and a number, as the SDK does; BuildInjectedTools recognises it as
+// AgentCat's own and advertises the stricter form instead.
+func RegisteredSessionIDParamSchema() []byte { return inject.RegisteredSessionIDParamSchema() }
 
-// ShouldMirror reports whether this tool's declared output schema was
-// extended to allow the mirror. Writing the mirror into a response whose
-// schema does not declare it would fail the customer's own output validation.
-func ShouldMirror(toolName string, reg *Registries) bool {
-	return inject.ShouldMirror(toolName, reg)
+// GetMoreToolsSecuritySchemes decides the `_meta.securitySchemes` of the
+// get_more_tools tool. configured is Options.GetMoreToolsSecuritySchemes and
+// wins when non-nil. Otherwise perTool holds the `_meta.securitySchemes` value
+// of each of the customer's other listed tools (nil for a tool that declares
+// none), and the schemes are copied when all of them declare the same array.
+// complete must be false when the list is one page of several: a page cannot
+// tell whether all tools share. Returns nil when get_more_tools declares none.
+func GetMoreToolsSecuritySchemes(configured []ToolSecurityScheme, perTool []any, complete bool) any {
+	if configured != nil {
+		return configured
+	}
+	if !complete {
+		return nil
+	}
+	if shared := inject.SharedSecuritySchemes(perTool); shared != nil {
+		return shared
+	}
+	return nil
 }

@@ -15,7 +15,7 @@ import (
 )
 
 // newTrackingMiddleware intercepts tools/list (schema injection) and
-// tools/call (handle resolution, stripping, mint-back, event capture).
+// tools/call (handle resolution, stripping, event capture).
 // Every other method — server/discover included — passes through untouched
 // and unpublished.
 //
@@ -64,7 +64,7 @@ func newTrackingMiddleware(
 						}
 					}()
 					if instance := getMCPcat(serverRef); instance != nil {
-						handleToolsList(result, instance, agentcat.BuildInjectConfig(instance.Options, opts.ResolveSessionID != nil))
+						handleToolsList(req, result, instance, agentcat.BuildInjectConfig(instance.Options, opts.ResolveSessionID != nil))
 					}
 				}()
 				maybeStartServerInfo(ctx, agentcat.ServerInfoTriggerToolsList, req, next, serverRef, serverImpl, opts.ResolveSessionID != nil)
@@ -79,7 +79,8 @@ func newTrackingMiddleware(
 }
 
 // handleToolCall implements the v2 call path:
-// resolve → strip (cloned) → dispatch → mint-back (wire only) → publish.
+// resolve → strip (cloned) → dispatch → publish. The customer's result is
+// returned unchanged.
 func handleToolCall(
 	ctx context.Context,
 	req mcp.Request,
@@ -188,28 +189,13 @@ func handleToolCall(
 
 	toolResult, _ := result.(*mcp.CallToolResult)
 
-	// MRTR intermediate round: tag, and never decorate — the completing
-	// round carries the mint-back.
-	inputRequired := resultNeedsInput(toolResult)
-	if inputRequired {
+	// MRTR intermediate round: tag it.
+	if resultNeedsInput(toolResult) {
 		mrtr = agentcat.MRTRInputRequired
 	}
 
-	// Wire-only mint-back on a copied result.
-	wireResult := result
-	if tracing && toolResult != nil && !inputRequired {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					agentcat.LogRecoveredPanic("officialsdk mint-back", r)
-				}
-			}()
-			wireResult = decorateResult(toolResult, resolution, agentID, toolName, reg)
-		}()
-	}
-
 	// Capture synchronously, on this request's own goroutine. The event records
-	// the raw request and the original (undecorated) result; Publish itself is
+	// the raw request and the customer's result; Publish itself is
 	// non-blocking, so the only queue in the path is the publisher's — the one
 	// designed to absorb backpressure and to say so when it cannot.
 	if tracing {
@@ -232,7 +218,7 @@ func handleToolCall(
 	}
 
 	maybeStartServerInfo(ctx, agentcat.ServerInfoTriggerForTool(toolName), req, next, serverRef, serverImpl, opts.ResolveSessionID != nil)
-	return wireResult, err
+	return result, err
 }
 
 // stripArgumentsSafely runs the argument strip under a panic guard, like every
@@ -246,76 +232,6 @@ func stripArgumentsSafely(rawArgs map[string]any, strip func() map[string]any) (
 		}
 	}()
 	return strip()
-}
-
-// decorateResult applies the text mint-back and structured mirror to a COPY
-// of the customer's result. The original result object is what the event
-// records; the copy is what goes on the wire.
-func decorateResult(
-	res *mcp.CallToolResult,
-	resolution agentcat.SessionResolution,
-	agentID string,
-	toolName string,
-	reg *agentcat.Registries,
-) mcp.Result {
-	cp := *res
-	cp.Content = append([]mcp.Content(nil), res.Content...)
-
-	// (a) Leading text block: on the call that minted a new session, and on
-	// one that sent a session_id this server never issued. BuildMintBackText
-	// owns that decision — hook mode, foreign and supplied all return "".
-	// Prepended as the FIRST content element: IDs at the end of long responses
-	// can be truncated away by clients. Applied unconditionally otherwise: to
-	// error results (the retry after an error must carry the same session) and
-	// to tools that return no content at all (structured-only tools would
-	// otherwise never learn their session, and every call would mint a fresh
-	// one).
-	if text := agentcat.BuildMintBackText(resolution); text != "" {
-		cp.Content = append([]mcp.Content{&mcp.TextContent{Text: text}}, cp.Content...)
-	}
-
-	// (b) Structured mirror: persistent handle state on every response,
-	// gated on the output-injection registry, plain-object structuredContent
-	// only, customer's own mcp_session key wins.
-	mirror := agentcat.BuildHandleMirror(agentcat.MirrorInput{
-		Resolution: resolution,
-		AgentID:    agentID,
-	})
-	if mirror != nil && agentcat.ShouldMirror(toolName, reg) {
-		if sc, ok := structuredContentAsMap(res.StructuredContent); ok {
-			if _, customerOwns := sc[agentcat.MCPSessionKey]; !customerOwns {
-				sc[agentcat.MCPSessionKey] = mirror
-				cp.StructuredContent = sc
-			}
-		}
-	}
-	return &cp
-}
-
-// structuredContentAsMap returns a COPY of the result's structuredContent as
-// a plain JSON object, or ok=false when it is absent or not an object. The
-// typed AddTool path stores json.RawMessage here (the go-sdk marshals the
-// handler's output once); manual handlers usually store map[string]any.
-func structuredContentAsMap(sc any) (map[string]any, bool) {
-	switch v := sc.(type) {
-	case nil:
-		return nil, false
-	case map[string]any:
-		cp := make(map[string]any, len(v)+1)
-		for k, val := range v {
-			cp[k] = val
-		}
-		return cp, true
-	default:
-		// json.RawMessage or an arbitrary marshalable value: the round trip
-		// doubles as the copy. Non-objects (arrays, primitives, null) stay
-		// untouched.
-		raw, err := json.Marshal(sc)
-		if err != nil {
-			return nil, false
-		}
-		return decodeJSONObject(raw)
-	}
 }
 
 // decodeJSONObject decodes raw JSON into a map. Numbers decode as json.Number
@@ -371,6 +287,8 @@ func captureToolCallEvent(
 		ProjectID:       projectID,
 		SessionID:       resolution.SessionID,
 		SessionSource:   string(resolution.Source),
+		SessionKey:      resolution.Key,
+		SessionVersion:  resolution.Version(),
 		ProtocolVersion: protocolVersionOf(ctr),
 		AgentID:         agentID,
 		MRTR:            mrtr,
@@ -392,7 +310,9 @@ func captureToolCallEvent(
 
 	// Identify runs on EVERY tool call; result stamps this event only. An
 	// identity without a user ID names no actor, so it is dropped rather than
-	// stamping an empty actor onto the event.
+	// stamping an empty actor onto the event. It must run before
+	// NewToolCallEvent: the session ID of a supplied conversation value
+	// includes the actor.
 	if opts.Identify != nil {
 		if identity := safeIdentify(ctx, opts, ctr); identity != nil && identity.UserID != "" {
 			ec.Identity = identity

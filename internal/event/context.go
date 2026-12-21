@@ -14,9 +14,18 @@ import (
 // onto the published event. There is no cache and no state shared between
 // requests: adapters build a fresh EventContext for every call.
 type EventContext struct {
-	ProjectID       string
-	SessionID       string
-	SessionSource   string
+	ProjectID string
+	// SessionID is a session ID already settled on the request path (hook
+	// mode). "" publishes no session ID unless SessionKey is set.
+	SessionID     string
+	SessionSource string
+	// SessionKey is the conversation value the agent sent as session_id
+	// (source supplied). NewToolCallEvent derives the session ID from it with
+	// the project, the identified actor and the event's UTC date, so Identity
+	// must be set before the event is built.
+	SessionKey string
+	// SessionVersion is the agentcat_session_version tag value; "" omits it.
+	SessionVersion  string
 	ServerName      string
 	ServerVersion   string
 	ClientName      string
@@ -30,25 +39,40 @@ type EventContext struct {
 }
 
 // NewToolCallEvent builds the single mcp:tools/call event for one call.
+//
+// When ec.SessionKey is set, the session ID is derived here from the
+// conversation value, the project, the actor that identify resolved for this
+// call (ec.Identity) and the UTC date of the event's own timestamp. This is
+// the point where identity has settled in both adapters.
 func NewToolCallEvent(ec *EventContext, duration *int32, isError bool, errorDetails error) *Event {
 	eventID := NewEventID()
 	eventType := "mcp:tools/call"
+	now := time.Now()
 	evt := &Event{
 		PublishEventRequest: agentcatapi.PublishEventRequest{
 			Id:        &eventID,
 			ProjectId: ec.ProjectID,
 			EventType: &eventType,
 			Duration:  duration,
-			Timestamp: core.Ptr(time.Now()),
+			Timestamp: core.Ptr(now),
 		},
+	}
+	sessionID := ec.SessionID
+	if ec.SessionKey != "" {
+		actorID := ""
+		if ec.Identity != nil {
+			actorID = ec.Identity.UserID
+		}
+		sessionID = handles.DeriveConversationSessionID(ec.SessionKey, ec.ProjectID, actorID, now)
 	}
 	// A sessionless event carries an explicit JSON null, never "".
 	// SetSessionId("") marks the NullableString as SET, so the API would
 	// receive an empty-string session and treat it as a real handle that every
 	// other sessionless event shares. Matches the TypeScript SDK's
-	// `sessionId: event.sessionId || null`.
-	if ec.SessionID != "" {
-		evt.SetSessionId(ec.SessionID)
+	// `sessionId: event.sessionId || null`. The backend assigns the session
+	// of an event without a session ID.
+	if sessionID != "" {
+		evt.SetSessionId(sessionID)
 	} else {
 		evt.SetSessionIdNil()
 	}
@@ -84,7 +108,7 @@ func NewToolCallEvent(ec *EventContext, duration *int32, isError bool, errorDeta
 
 // ApplySDKTags merges the SDK-owned tags into the event AFTER customer tags
 // (SDK wins on collision). SDK tags bypass customer tag validation and the
-// 50-tag cap, so agent IDs are clamped for this channel.
+// 50-tag cap, so agent IDs and session keys are clamped for this channel.
 func ApplySDKTags(evt *Event, ec *EventContext) {
 	tags := map[string]string{}
 	if evt.Tags != nil {
@@ -93,6 +117,12 @@ func ApplySDKTags(evt *Event, ec *EventContext) {
 		}
 	}
 	tags[constants.TagSessionSource] = ec.SessionSource
+	if ec.SessionVersion != "" {
+		tags[constants.TagSessionVersion] = ec.SessionVersion
+	}
+	if ec.SessionKey != "" {
+		tags[constants.TagSessionKey] = handles.ClampSessionKey(ec.SessionKey)
+	}
 	if ec.AgentID != "" {
 		tags[constants.TagAgentID] = handles.ClampAgentID(ec.AgentID)
 		tags[constants.TagAgentSource] = "supplied"

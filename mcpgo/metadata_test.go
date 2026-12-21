@@ -287,8 +287,9 @@ func TestCustomContextDescription_UsedInInjectedParam(t *testing.T) {
 // --- G9: session attribution is stateless ---
 
 // TestSessionIDIgnoresTransportSession pins that the transport session ID plays
-// no part in session attribution: two calls on one HTTP session get two distinct
-// minted sessions, and neither is derived from the session ID.
+// no part in session attribution: two calls on one HTTP session that send no
+// session_id publish no session ID (AgentCat assigns the session), and
+// nothing is derived from the transport session ID.
 func TestSessionIDIgnoresTransportSession(t *testing.T) {
 	opts := &Options{
 		DisableReportMissing:   true,
@@ -303,8 +304,10 @@ func TestSessionIDIgnoresTransportSession(t *testing.T) {
 	if len(events) != 2 {
 		t.Fatalf("expected 2 tool-call events, got %d", len(events))
 	}
-	if events[0].GetSessionId() == events[1].GetSessionId() {
-		t.Error("each minted call gets its own session; nothing is keyed off the transport session")
+	for i, evt := range events {
+		if evt.SessionId.Get() != nil {
+			t.Errorf("event %d: a call without session_id must publish without a session ID, got %q", i, evt.GetSessionId())
+		}
 	}
 
 	rawSessionID := mcpClient.GetSessionId()
@@ -315,9 +318,6 @@ func TestSessionIDIgnoresTransportSession(t *testing.T) {
 	for i, evt := range events {
 		if evt.GetSessionId() == derived {
 			t.Errorf("event %d session is derived from the transport session ID (%q)", i, rawSessionID)
-		}
-		if !strings.HasPrefix(evt.GetSessionId(), "ses_") {
-			t.Errorf("session ID missing ses_ prefix: %q", evt.GetSessionId())
 		}
 	}
 }

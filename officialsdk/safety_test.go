@@ -62,7 +62,7 @@ func TestConcurrentToolsList_ContextInjection_NoSharedToolMutation(t *testing.T)
 
 // TestConcurrentIdentifyChanges_NoRace hammers tool calls while the Identify
 // callback keeps returning different identities with UserData maps, verifying
-// (under -race) that per-call resolution, decoration, and identity stamping
+// (under -race) that per-call session resolution and identity stamping
 // are properly synchronized across concurrent calls. They must never
 // cross-attribute: state flows through locals only.
 func TestConcurrentIdentifyChanges_NoRace(t *testing.T) {

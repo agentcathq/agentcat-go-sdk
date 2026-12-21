@@ -1,7 +1,6 @@
 package mcpgo
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -113,8 +112,8 @@ func (c *capturer) loadRegistries() *agentcat.Registries {
 }
 
 // newToolMiddleware implements the v2 call path as an mcp-go tool handler
-// middleware: resolve → strip (cloned) → dispatch → mint-back (wire only)
-// → publish. Installed via MCPServer.Use at Track time. Every other MCP
+// middleware: resolve → strip (cloned) → dispatch → publish. The customer's
+// result is returned unchanged. Installed via MCPServer.Use at Track time. Every other MCP
 // method passes through untouched and unpublished.
 func newToolMiddleware(c *capturer) server.ToolHandlerMiddleware {
 	mcpServer := c.server
@@ -179,19 +178,6 @@ func newToolMiddleware(c *capturer) server.ToolHandlerMiddleware {
 			}
 			duration := int32(ms)
 
-			// Wire-only mint-back on a copied result.
-			wireResult := result
-			if tracing && result != nil {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							agentcat.LogRecoveredPanic("mcpgo mint-back", r)
-						}
-					}()
-					wireResult = decorateResult(result, resolution, agentID, toolName, reg)
-				}()
-			}
-
 			// Which side publishes is decided from state both sides read off
 			// the same request, so for the calls that reach here the two are
 			// mutually exclusive:
@@ -227,21 +213,20 @@ func newToolMiddleware(c *capturer) server.ToolHandlerMiddleware {
 						resolution: resolution,
 						agentID:    agentID,
 						duration:   duration,
-						original:   result,
 					}
 					// request.Params.Task is MCP's task augmentation — a detached
 					// long-running execution — NOT an AgentCat session. AgentCat
 					// has no "task" identifier; every Task here is mcp-go's.
-					if err != nil || request.Params.Task != nil || wireResult == nil {
+					if err != nil || request.Params.Task != nil || result == nil {
 						c.publishCall(ctx, request, result, err, record)
 						return
 					}
-					c.pending.stash(wireResult, record)
+					c.pending.stash(result, record)
 				}()
 			}
 
 			maybeStartServerInfo(ctx, agentcat.ServerInfoTriggerForTool(toolName), c)
-			return wireResult, err
+			return result, err
 		}
 	}
 }
@@ -284,229 +269,6 @@ func rebuildRawArguments(raw json.RawMessage, stripped map[string]any) json.RawM
 		return nil
 	}
 	return cleaned
-}
-
-// decorateResult applies the text mint-back and structured mirror to a COPY of
-// the customer's result. The original result object is what the event records;
-// the copy is what goes on the wire.
-func decorateResult(
-	res *mcp.CallToolResult,
-	resolution agentcat.SessionResolution,
-	agentID string,
-	toolName string,
-	reg *agentcat.Registries,
-) *mcp.CallToolResult {
-	cp := *res
-	cp.Content = append([]mcp.Content(nil), res.Content...)
-
-	// (a) Leading text block: on the call that minted a new session, and on
-	// one that sent a session_id this server never issued. BuildMintBackText
-	// owns that decision — hook mode, foreign and supplied all return "".
-	// Prepended as the FIRST content element: IDs at the end of long responses
-	// can be truncated away by clients. Applied unconditionally otherwise: to
-	// error results (the retry after an error must carry the same session) and
-	// to tools that return no content at all (structured-only tools would
-	// otherwise never learn their session, and every call would mint a fresh
-	// one).
-	if text := agentcat.BuildMintBackText(resolution); text != "" {
-		cp.Content = append([]mcp.Content{mcp.NewTextContent(text)}, cp.Content...)
-	}
-
-	// (b) Structured mirror: persistent handle state on every response, gated
-	// on the output-injection registry, plain-object structuredContent only,
-	// customer's own mcp_session key wins.
-	mirror := agentcat.BuildHandleMirror(agentcat.MirrorInput{
-		Resolution: resolution,
-		AgentID:    agentID,
-	})
-	if mirror != nil && agentcat.ShouldMirror(toolName, reg) {
-		if sc, ok := structuredContentAsMap(res); ok {
-			if _, customerOwns := sc[agentcat.MCPSessionKey]; !customerOwns {
-				sc[agentcat.MCPSessionKey] = mirror
-				cp.StructuredContent = sc
-				// The preserved wire bytes would otherwise win at marshal time.
-				clearRawStructuredContent(&cp)
-			}
-		}
-	}
-	return &cp
-}
-
-// undecorateResult returns a COPY of result with AgentCat's own decoration
-// removed, or result untouched when none of it is provably ours.
-//
-// It runs only where the per-call record was lost (the result was replaced, or
-// its record was evicted), so the published event still carries the customer's
-// original response — the wire-only rule holds on every path. Nothing is
-// removed unless it can be rebuilt byte-for-byte from the SDK's own copy
-// generators, so customer content is never touched.
-func undecorateResult(res *mcp.CallToolResult) *mcp.CallToolResult {
-	if res == nil {
-		return nil
-	}
-
-	content, droppedText := withoutMintBackBlocks(res.Content)
-	structured, droppedMirror := withoutHandleMirror(res)
-	if !droppedText && !droppedMirror {
-		return res
-	}
-
-	cp := *res
-	if droppedText {
-		cp.Content = content
-	}
-	if droppedMirror {
-		cp.StructuredContent = structured
-		// The preserved wire bytes would otherwise win at marshal time.
-		clearRawStructuredContent(&cp)
-	}
-	return &cp
-}
-
-// withoutMintBackBlocks drops every content block that is provably a mint-back
-// block this SDK prepended. Position is not assumed even though decorateResult
-// writes the block first: an outer middleware may have added content of its
-// own around ours.
-func withoutMintBackBlocks(content []mcp.Content) ([]mcp.Content, bool) {
-	dropped := false
-	kept := make([]mcp.Content, 0, len(content))
-	for _, block := range content {
-		var text string
-		switch tc := block.(type) {
-		case mcp.TextContent:
-			text = tc.Text
-		case *mcp.TextContent:
-			if tc != nil {
-				text = tc.Text
-			}
-		}
-		if text != "" && isMintBackText(text) {
-			dropped = true
-			continue
-		}
-		kept = append(kept, block)
-	}
-	if !dropped {
-		return content, false
-	}
-	return kept, true
-}
-
-// invalidMintBack is the one block this SDK renders that names no handle, so
-// it cannot be recognised by scanning for a ses_ value. Without matching it
-// explicitly the correction would survive undecoration and land in the
-// published event, breaking the wire-only rule.
-var invalidMintBack = agentcat.BuildMintBackText(
-	agentcat.SessionResolution{Source: agentcat.SessionSourceInvalid})
-
-// isMintBackText reports whether text is exactly a mint-back block this SDK
-// renders — either the correction, or the issued block for the session ID the
-// text itself names.
-func isMintBackText(text string) bool {
-	if text == invalidMintBack {
-		return true
-	}
-	sessionID := sessionIDFromMintBack(text)
-	return sessionID != "" && agentcat.BuildMintBackText(
-		agentcat.SessionResolution{SessionID: sessionID, Source: agentcat.SessionSourceMinted}) == text
-}
-
-// sessionIDFromMintBack extracts the ses_ handle a mint-back block names.
-func sessionIDFromMintBack(text string) string {
-	start := strings.Index(text, string(agentcat.PrefixSession)+"_")
-	if start < 0 {
-		return ""
-	}
-	end := start
-	for end < len(text) && isHandleChar(text[end]) {
-		end++
-	}
-	return text[start:end]
-}
-
-func isHandleChar(c byte) bool {
-	return c == '_' ||
-		(c >= '0' && c <= '9') ||
-		(c >= 'a' && c <= 'z') ||
-		(c >= 'A' && c <= 'Z')
-}
-
-// withoutHandleMirror drops the mcp_session entry when its value is provably
-// the {session_id?, agent_id?, status?} mirror this SDK builds. A customer's
-// own value under that key is left alone: decorateResult never overwrites
-// one, so it cannot be ours.
-func withoutHandleMirror(res *mcp.CallToolResult) (map[string]any, bool) {
-	structured, ok := structuredContentAsMap(res)
-	if !ok {
-		return nil, false
-	}
-	mirror, ok := structured[agentcat.MCPSessionKey].(map[string]any)
-	if !ok {
-		return nil, false
-	}
-
-	sessionID, _ := mirror[agentcat.ParamSessionID].(string)
-	agentID, _ := mirror[agentcat.ParamAgentID].(string)
-	// Try every resolution this SDK could have mirrored. Enumerating
-	// resolutions rather than reading the status member keeps this honest as
-	// sources are added: invalid produces a mirror with no session_id key, and
-	// hook and foreign produce one with agent_id alone.
-	for _, res := range []agentcat.SessionResolution{
-		{SessionID: sessionID, Source: agentcat.SessionSourceMinted},
-		{SessionID: sessionID, Source: agentcat.SessionSourceSupplied},
-		{Source: agentcat.SessionSourceInvalid},
-		{SessionID: sessionID, Source: agentcat.SessionSourceHook, HookMode: true},
-	} {
-		rebuilt := agentcat.BuildHandleMirror(agentcat.MirrorInput{Resolution: res, AgentID: agentID})
-		if reflect.DeepEqual(rebuilt, mirror) {
-			delete(structured, agentcat.MCPSessionKey)
-			return structured, true
-		}
-	}
-	return nil, false
-}
-
-// structuredContentAsMap returns a COPY of the result's structured content as
-// a plain JSON object, or ok=false when it is absent or not an object. Server
-// handlers usually store a map or a Go value; RawStructuredContent is only set
-// when a result was decoded from the wire, and it wins on re-marshal, so it is
-// preferred as the source when present.
-func structuredContentAsMap(res *mcp.CallToolResult) (map[string]any, bool) {
-	if raw := rawStructuredBytes(res); len(raw) > 0 {
-		return decodeJSONObject(raw)
-	}
-	switch v := res.StructuredContent.(type) {
-	case nil:
-		return nil, false
-	case map[string]any:
-		cp := make(map[string]any, len(v)+1)
-		for key, val := range v {
-			cp[key] = val
-		}
-		return cp, true
-	default:
-		// json.RawMessage or an arbitrary marshalable value: the round trip
-		// doubles as the copy.
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return nil, false
-		}
-		return decodeJSONObject(raw)
-	}
-}
-
-// decodeJSONObject decodes raw JSON into a map. Numbers decode as json.Number
-// so they re-marshal as the customer's original literal — decoding them as
-// float64 would change large integers (and break an "type":"integer" output
-// schema). Non-objects (arrays, primitives, null) are rejected untouched.
-func decodeJSONObject(raw []byte) (map[string]any, bool) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil || m == nil {
-		return nil, false
-	}
-	return m, true
 }
 
 // errorTextFromResult joins the text blocks of an errored tool result. Both the
@@ -555,6 +317,8 @@ func (c *capturer) captureToolCallEvent(
 		ProjectID:       c.projectID,
 		SessionID:       resolution.SessionID,
 		SessionSource:   string(resolution.Source),
+		SessionKey:      resolution.Key,
+		SessionVersion:  resolution.Version(),
 		ServerName:      c.serverName,
 		ServerVersion:   c.serverVersion,
 		SDKLanguage:     "Go",
@@ -565,7 +329,8 @@ func (c *capturer) captureToolCallEvent(
 
 	// Identify runs on EVERY tool call; the result stamps this event only. An
 	// identity without a user ID names no actor, so it is dropped rather than
-	// stamping an empty actor.
+	// stamping an empty actor. It must run before NewToolCallEvent: the
+	// session ID of a supplied conversation value includes the actor.
 	if opts.Identify != nil {
 		if identity := safeIdentify(ctx, opts, &request); identity != nil && identity.UserID != "" {
 			ec.Identity = identity

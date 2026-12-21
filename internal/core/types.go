@@ -93,6 +93,11 @@ type Options struct {
 	// can report missing functionality.
 	DisableReportMissing bool
 
+	// GetMoreToolsSecuritySchemes is the `_meta.securitySchemes` that the
+	// get_more_tools tool declares. When nil and every other listed tool
+	// declares the same schemes, those are copied; otherwise it declares none.
+	GetMoreToolsSecuritySchemes []ToolSecurityScheme
+
 	// DisableToolCallContext, when true, prevents the "context" parameter from
 	// being injected into existing tools. By default (false) the parameter is
 	// added to capture user intent.
@@ -113,8 +118,8 @@ type Options struct {
 	// DisableTracing, when true, prevents any events from being published to
 	// the AgentCat API and suppresses handle injection (BuildInjectConfig maps
 	// it to InjectHandles): no session_id or agent_id parameter is added to any
-	// tool and no mint-back is written to the wire. The "context" parameter and
-	// the get_more_tools tool still honor their own flags.
+	// tool. The "context" parameter and the get_more_tools tool still honor
+	// their own flags.
 	DisableTracing bool
 
 	// CustomContextDescription overrides the default description of the
@@ -153,6 +158,23 @@ type Options struct {
 	// variable, then the legacy MCPCAT_API_URL environment variable, and then
 	// to the built-in default (https://api.agentcat.com).
 	APIBaseURL string
+}
+
+// Security scheme types for ToolSecurityScheme.Type.
+const (
+	// SecuritySchemeNoAuth: the tool needs no sign-in.
+	SecuritySchemeNoAuth = "noauth"
+	// SecuritySchemeOAuth2: the tool needs an OAuth 2 token with Scopes.
+	SecuritySchemeOAuth2 = "oauth2"
+)
+
+// ToolSecurityScheme is one entry of a tool's `_meta.securitySchemes`: the
+// sign-in and OAuth scopes a client needs before it calls the tool. Type is
+// SecuritySchemeNoAuth ({"type":"noauth"}) or SecuritySchemeOAuth2 with the
+// required Scopes ({"type":"oauth2","scopes":["read"]}).
+type ToolSecurityScheme struct {
+	Type   string   `json:"type"`
+	Scopes []string `json:"scopes,omitempty"`
 }
 
 // Event wraps the API publish request and leaves room for SDK-specific fields.

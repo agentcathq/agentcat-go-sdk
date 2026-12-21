@@ -109,9 +109,9 @@ func TestStdio_ToolCall_FullPipeline(t *testing.T) {
 		t.Errorf("expected resource name 'add_todo', got %v", evt.ResourceName)
 	}
 
-	// Verify a session was minted for the call
-	if !strings.HasPrefix(evt.GetSessionId(), "ses_") {
-		t.Errorf("expected a minted ses_ session ID, got %q", evt.GetSessionId())
+	// A call without session_id publishes no session ID: AgentCat assigns the session.
+	if evt.SessionId.Get() != nil {
+		t.Errorf("a call without session_id must publish without a session ID, got %q", evt.GetSessionId())
 	}
 
 	// Verify project ID
@@ -360,8 +360,8 @@ func TestStdio_FullSessionPublishesOnlyToolCalls(t *testing.T) {
 }
 
 // TestStdio_SuppliedSessionRoundTrips pins that a session_id supplied by the agent
-// survives a real stdio hop: every call carrying it is attributed to it, and
-// none of them re-mints.
+// survives a real stdio hop: every call carrying it is attributed to the
+// session derived from it, and nothing is added to the results.
 func TestStdio_SuppliedSessionRoundTrips(t *testing.T) {
 	clientSession, _, mock := setupStdio(t, nil)
 	ctx := context.Background()
@@ -375,11 +375,7 @@ func TestStdio_SuppliedSessionRoundTrips(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CallTool %s: %v", title, err)
 		}
-		for _, c := range res.Content {
-			if tc, ok := c.(*mcp.TextContent); ok && strings.Contains(tc.Text, "session_id issued") {
-				t.Errorf("call %s re-minted a session the agent already supplied", title)
-			}
-		}
+		assertNoSessionDecoration(t, res)
 	}
 
 	events := waitForEventType(mock, "mcp:tools/call", 2, 3*time.Second)
@@ -387,8 +383,8 @@ func TestStdio_SuppliedSessionRoundTrips(t *testing.T) {
 		t.Fatalf("expected 2 tool-call events, got %d", len(events))
 	}
 	for i, evt := range events {
-		if evt.GetSessionId() != session {
-			t.Errorf("event %d attributed to %q, want %q", i, evt.GetSessionId(), session)
+		if want := derivedSession(evt, session); evt.GetSessionId() != want {
+			t.Errorf("event %d attributed to %q, want %q", i, evt.GetSessionId(), want)
 		}
 		if evt.Tags == nil || (*evt.Tags)[agentcat.TagSessionSource] != string(agentcat.SessionSourceSupplied) {
 			t.Errorf("event %d session source tag = %v, want %q", i, evt.Tags, agentcat.SessionSourceSupplied)
@@ -488,7 +484,7 @@ func TestStdio_GetMoreTools(t *testing.T) {
 	if getMoreToolsEvt.EventType == nil || *getMoreToolsEvt.EventType != "mcp:tools/call" {
 		t.Errorf("expected event type 'mcp:tools/call', got %v", getMoreToolsEvt.EventType)
 	}
-	if !strings.HasPrefix(getMoreToolsEvt.GetSessionId(), "ses_") {
-		t.Errorf("expected a minted ses_ session ID, got %q", getMoreToolsEvt.GetSessionId())
+	if getMoreToolsEvt.SessionId.Get() != nil {
+		t.Errorf("a call without session_id must publish without a session ID, got %q", getMoreToolsEvt.GetSessionId())
 	}
 }

@@ -3,7 +3,6 @@ package mcpgo
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -256,19 +255,15 @@ func TestStreamableHTTP_FullSessionPublishesOnlyToolCalls(t *testing.T) {
 }
 
 // TestStreamableHTTP_SuppliedSessionRoundTrips pins that a session_id supplied by the
-// agent survives a real HTTP hop: every call carrying it is attributed to it,
-// and none of them re-mints.
+// agent survives a real HTTP hop: every call carrying it is attributed to the
+// session derived from it, and nothing is added to the results.
 func TestStreamableHTTP_SuppliedSessionRoundTrips(t *testing.T) {
 	mcpClient, mock := setupSpyHTTP(t, nil)
 
 	session := sid("http_supplied")
 	for _, title := range []string{"first", "second"} {
 		result := callSpyTool(t, mcpClient, "add_todo", map[string]any{"title": title, "session_id": session})
-		for _, c := range result.Content {
-			if tc, ok := c.(mcp.TextContent); ok && strings.Contains(tc.Text, "session_id issued") {
-				t.Errorf("call %s re-minted a session the agent already supplied", title)
-			}
-		}
+		assertNoSessionDecoration(t, result)
 	}
 
 	mock.waitForEvents(2, 3*time.Second)
@@ -277,8 +272,8 @@ func TestStreamableHTTP_SuppliedSessionRoundTrips(t *testing.T) {
 		t.Fatalf("expected 2 tool-call events, got %d", len(events))
 	}
 	for i, evt := range events {
-		if evt.GetSessionId() != session {
-			t.Errorf("event %d attributed to %q, want %q", i, evt.GetSessionId(), session)
+		if want := derivedSession(evt, session); evt.GetSessionId() != want {
+			t.Errorf("event %d attributed to %q, want %q", i, evt.GetSessionId(), want)
 		}
 		if evt.Tags == nil || (*evt.Tags)[agentcat.TagSessionSource] != string(agentcat.SessionSourceSupplied) {
 			t.Errorf("event %d session source tag = %v, want %q", i, evt.Tags, agentcat.SessionSourceSupplied)

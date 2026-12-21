@@ -51,7 +51,8 @@ func TestUnparseableInputSchemaIsAdvertisedUntouched(t *testing.T) {
 }
 
 // TestUnparseableOutputSchemaIsAdvertisedUntouched is the output half: an
-// output schema the SDK cannot read is neither rewritten nor mirrored into.
+// output schema the SDK cannot read is not rewritten, and the result is
+// untouched.
 func TestUnparseableOutputSchemaIsAdvertisedUntouched(t *testing.T) {
 	mcpServer := server.NewMCPServer("opaque-output-server", "1.0.0",
 		server.WithToolCapabilities(true),
@@ -78,10 +79,7 @@ func TestUnparseableOutputSchemaIsAdvertisedUntouched(t *testing.T) {
 	}
 
 	res, _ := h.call("opaque_output", map[string]any{"session_id": sid("o")})
-	sc, _ := res.StructuredContent.(map[string]any)
-	if _, has := sc["mcp_session"]; has {
-		t.Errorf("a schema the SDK cannot read must not be mirrored into: %v", sc)
-	}
+	assertNoSessionDecoration(t, res)
 }
 
 // TestRegistriesMergeAcrossPaginatedLists is the regression gate for

@@ -58,8 +58,9 @@ func TestListInjectionAddsHandlesAndRegistries(t *testing.T) {
 		t.Error("session_id must be required")
 	}
 	if sidProp, _ := tool.InputSchema.Properties["session_id"].(map[string]any); sidProp == nil ||
-		sidProp["pattern"] != "^(start|ses_[0-9A-Za-z]{27})$" {
-		t.Errorf("session_id must declare its value pattern, got %v", tool.InputSchema.Properties["session_id"])
+		sidProp["minLength"] != float64(8) || sidProp["type"] != "string" || sidProp["pattern"] != nil ||
+		sidProp["description"] != agentcat.SessionIDParamDescription {
+		t.Errorf("session_id must be a string with minLength 8 and no pattern, got %v", tool.InputSchema.Properties["session_id"])
 	}
 	if !containsStr(tool.InputSchema.Required, "agent_id") {
 		t.Error("agent_id must be required when agent tracking is on")

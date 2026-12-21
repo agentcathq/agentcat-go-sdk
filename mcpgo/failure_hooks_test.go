@@ -98,8 +98,8 @@ func TestFailedCallsPublishExactlyOneEvent(t *testing.T) {
 			if evt.IsError == nil || !*evt.IsError {
 				t.Error("the event must be marked as an error")
 			}
-			if evt.GetSessionId() != sid("f") {
-				t.Errorf("the supplied session must attribute the failure, got %q", evt.GetSessionId())
+			if got, want := evt.GetSessionId(), derivedSession(evt, sid("f")); got != want {
+				t.Errorf("the supplied session must attribute the failure, got %q, want %q", got, want)
 			}
 			if evt.ResourceName == nil || *evt.ResourceName != tc.tool {
 				t.Errorf("resource name = %v, want %q", evt.ResourceName, tc.tool)
@@ -282,8 +282,8 @@ func TestTaskAugmentedCallsPublishExactlyOneEvent(t *testing.T) {
 				t.Fatalf("expected exactly 1 event, got %d", len(events))
 			}
 			evt := events[0]
-			if evt.GetSessionId() != sid("t") {
-				t.Errorf("supplied session must attribute the event, got %q", evt.GetSessionId())
+			if got, want := evt.GetSessionId(), derivedSession(evt, sid("t")); got != want {
+				t.Errorf("supplied session must attribute the event, got %q, want %q", got, want)
 			}
 			// The event must describe the tool's real outcome, not the
 			// task envelope the request handler answered with.
@@ -297,12 +297,12 @@ func TestTaskAugmentedCallsPublishExactlyOneEvent(t *testing.T) {
 	}
 }
 
-// TestEvictedRecordPublishesUndecoratedResponse pins the wire-only constraint
-// on the eviction path. The per-call record is held in a bounded map, so a
-// burst of calls inside one call's stash→claim window can evict its record.
-// The event published on that miss must still carry the customer's ORIGINAL
-// response — never AgentCat's decorated copy.
-func TestEvictedRecordPublishesUndecoratedResponse(t *testing.T) {
+// TestEvictedRecordStillPublishesTheResponse pins the eviction path. The
+// per-call record is held in a bounded map, so a burst of calls inside one
+// call's stash→claim window can evict its record. The call must still publish
+// one event carrying the customer's response, and the wire result must be the
+// customer's own.
+func TestEvictedRecordStillPublishesTheResponse(t *testing.T) {
 	mcpServer, _ := CreateTodoServerSimple()
 	registerHandleFixtures(mcpServer)
 
@@ -324,7 +324,7 @@ func TestEvictedRecordPublishesUndecoratedResponse(t *testing.T) {
 	})
 
 	h := newSpyHarnessOn(t, mcpServer, nil, "proj_test")
-	h.listTools() // so the mirror registry exists and structured_only mirrors
+	h.listTools()
 
 	req := mcp.CallToolRequest{}
 	req.Params.Name = "structured_only"
@@ -333,10 +333,7 @@ func TestEvictedRecordPublishesUndecoratedResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CallTool: %v", err)
 	}
-	// Precondition: the wire result really is decorated.
-	if !strings.Contains(firstText(t, res), "session_id issued") {
-		t.Fatalf("fixture must produce a decorated wire result: %q", firstText(t, res))
-	}
+	assertNoSessionDecoration(t, res)
 
 	var evt *agentcat.Event
 	for _, candidate := range filterEvents(h.Mock.getEvents(), "mcp:tools/call") {
@@ -349,12 +346,6 @@ func TestEvictedRecordPublishesUndecoratedResponse(t *testing.T) {
 	}
 
 	response := fmt.Sprint(evt.Response)
-	if strings.Contains(response, "[session_id") {
-		t.Errorf("mint-back leaked into the published event response: %s", response)
-	}
-	if strings.Contains(response, "mcp_session") {
-		t.Errorf("mirror leaked into the published event response: %s", response)
-	}
 	if !strings.Contains(response, "structured") {
 		t.Errorf("the customer's own payload must survive: %s", response)
 	}
@@ -574,19 +565,20 @@ func TestFailedCallsPublishNothingWhenTracingDisabled(t *testing.T) {
 	}
 }
 
-// TestUnknownToolFailureMintsWhenNoHandleSupplied pins that a failure without a
-// supplied handle still gets a session, so the event is never unattributed.
-func TestUnknownToolFailureMintsWhenNoHandleSupplied(t *testing.T) {
+// TestUnknownToolFailureWithoutHandleIsOmitted pins that a failure without a
+// supplied handle publishes no session ID, with source omitted: AgentCat
+// assigns the session, and the SDK never creates a random one.
+func TestUnknownToolFailureWithoutHandleIsOmitted(t *testing.T) {
 	h := newSpyHarnessOn(t, newFailureServer(t), nil, "proj_test")
 
 	events := callFailing(t, h, "no_such_tool", map[string]any{})
 	if len(events) != 1 {
 		t.Fatalf("expected exactly 1 event, got %d", len(events))
 	}
-	if !strings.HasPrefix(events[0].GetSessionId(), "ses_") {
-		t.Errorf("failure event must carry a session, got %q", events[0].GetSessionId())
+	if events[0].SessionId.Get() != nil {
+		t.Errorf("failure event must have no session ID, got %q", events[0].GetSessionId())
 	}
-	if (*events[0].Tags)["agentcat_session_id_source"] != "minted" {
-		t.Errorf("session source = %v, want minted", *events[0].Tags)
+	if (*events[0].Tags)["agentcat_session_id_source"] != "omitted" {
+		t.Errorf("session source = %v, want omitted", *events[0].Tags)
 	}
 }

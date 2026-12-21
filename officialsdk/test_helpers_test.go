@@ -1,37 +1,48 @@
 package officialsdk
 
 import (
+	"encoding/json"
 	"strings"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	agentcat "go.agentcat.com/sdk/v2"
 )
 
-// sid returns a syntactically valid session ID that still reads as its label
-// in a failure message. Real KSUIDs are opaque; test fixtures should not be.
-//
-// The body is exactly 27 ASCII base62 characters, so it satisfies
-// agentcat.IsValidSessionID by construction and the slice can never split a
-// rune. Use it for any ses_ literal that travels as a session_id tool-call
-// argument, or that must equal one — a short literal like "ses_abc" is
-// rejected as a value this server never issued. Literals that seed an Event,
-// an exporter, or the redactor directly are never resolved and need no helper.
+// sid returns a conversation value for the session_id argument that still
+// reads as its label in a failure message. Any non-empty value is accepted;
+// the event's session ID is derived from it (see derivedSession).
 func sid(label string) string {
-	var b strings.Builder
-	for _, r := range label {
-		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-			b.WriteRune(r)
-		}
-	}
-	return "ses_" + (b.String() + strings.Repeat("0", 27))[:27]
+	return "conv-" + label
 }
 
-// mintBackFor renders the text block this SDK prepends on the
-// call that minted sessionID. Tests assert against the real generator rather
-// than a copied literal, so a copy change cannot pass here and fail on the
-// wire.
-func mintBackFor(sessionID string) string {
-	return agentcat.BuildMintBackText(agentcat.SessionResolution{
-		SessionID: sessionID,
-		Source:    agentcat.SessionSourceMinted,
-	})
+// derivedSession is the session ID an event must carry when the agent sent
+// value as session_id: derived from the value, the event's project, the actor
+// identify resolved (the event's given actor ID) and the event's UTC date.
+func derivedSession(evt *agentcat.Event, value string) string {
+	actor := ""
+	if evt.IdentifyActorGivenId != nil {
+		actor = *evt.IdentifyActorGivenId
+	}
+	return agentcat.DeriveConversationSessionID(strings.TrimSpace(value), evt.ProjectId, actor, *evt.Timestamp)
+}
+
+// assertNoSessionDecoration fails when a result carries anything of the
+// removed two-step handshake: a leading [session_id …] text block, or an
+// mcp_session member in structuredContent.
+func assertNoSessionDecoration(t *testing.T, result *mcp.CallToolResult) {
+	t.Helper()
+	if result == nil {
+		return
+	}
+	for _, c := range result.Content {
+		if tc, ok := c.(*mcp.TextContent); ok && strings.HasPrefix(tc.Text, "[session_id") {
+			t.Errorf("result carries a session text block: %q", tc.Text)
+		}
+	}
+	raw, _ := json.Marshal(result)
+	if strings.Contains(string(raw), `"mcp_session"`) {
+		t.Errorf("result carries mcp_session: %s", raw)
+	}
 }

@@ -128,9 +128,9 @@ func main() {
 		// tool and stops it from ever showing session instructions to the agent:
 		// you own correlation. Return your own ID (a workflow/trace/thread ID)
 		// and AgentCat derives the same ses_ session from it deterministically,
-		// across processes, restarts, and languages. Return "" or an error to
-		// silently mint a random session for that one call. Like Identify, it runs
-		// on every tool call — keep it cheap.
+		// across processes, restarts, and languages. Return "" or an error and
+		// the call publishes with no session ID (the AgentCat backend assigns
+		// one). Like Identify, it runs on every tool call — keep it cheap.
 		//
 		//	ResolveSessionID: func(ctx context.Context, req mcp.Request) (string, error) {
 		//		return workflowIDFromContext(ctx), nil

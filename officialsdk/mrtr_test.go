@@ -9,7 +9,6 @@ package officialsdk
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,8 +23,8 @@ import (
 
 // wireRecorder records the tools/call results that leave the server, exactly as
 // the transport marshals them. Installed as the OUTERMOST receiving middleware
-// (added after the tracking middleware), so it sees the decorated wire copy —
-// not the customer's original result.
+// (added after the tracking middleware), so it sees exactly what the client
+// receives.
 type wireRecorder struct {
 	mu      sync.Mutex
 	results []*mcp.CallToolResult
@@ -215,8 +214,8 @@ func TestMRTRModernClientPublishesTaggedPair(t *testing.T) {
 		"input_required": intermediate,
 		"continuation":   completing,
 	} {
-		if evt.GetSessionId() != sid("mrtr_e2e") {
-			t.Errorf("%s round attributed to %q, want ses_mrtr_e2e", name, evt.GetSessionId())
+		if want := derivedSession(evt, sid("mrtr_e2e")); evt.GetSessionId() != want {
+			t.Errorf("%s round attributed to %q, want %q", name, evt.GetSessionId(), want)
 		}
 	}
 
@@ -233,13 +232,9 @@ func TestMRTRModernClientPublishesTaggedPair(t *testing.T) {
 	}
 }
 
-// TestMRTRIntermediateRoundCarriesNoMintBack pins the wire-level rule: the
-// intermediate (input-required) round is never decorated, even when the call
-// minted a session — the completing round carries the mint-back instead.
-//
-// Omitting session_id is what makes this non-vacuous: with a minted session the
-// decoration WOULD be applied on any ordinary result.
-func TestMRTRIntermediateRoundCarriesNoMintBack(t *testing.T) {
+// TestMRTRRoundsAreUntouched pins the wire-level rule: neither the
+// intermediate (input-required) round nor the completing round is changed.
+func TestMRTRRoundsAreUntouched(t *testing.T) {
 	server, mock, recorder := newMRTRServer(t)
 	var elicits atomic.Int32
 	cs := connectElicitingClient(t, server, false, &elicits)
@@ -261,33 +256,22 @@ func TestMRTRIntermediateRoundCarriesNoMintBack(t *testing.T) {
 		t.Fatalf("expected 2 wire results, got %d", len(rounds))
 	}
 
-	// Round 1: the handler returned an empty result and nothing was appended to
-	// it, so the content must still be empty — not merely free of a mint-back.
+	// Round 1: the handler returned an empty result and nothing was added.
 	if got := len(rounds[0].Content); got != 0 {
-		t.Errorf("the input-required round must stay undecorated, got %d content block(s): %v",
+		t.Errorf("the input-required round must stay unchanged, got %d content block(s): %v",
 			got, rounds[0].Content)
 	}
 	if rounds[0].StructuredContent != nil {
-		t.Errorf("the input-required round must stay undecorated, got structured content %v",
+		t.Errorf("the input-required round must stay unchanged, got structured content %v",
 			rounds[0].StructuredContent)
 	}
 
-	// Round 2 minted its own session and DID carry the mint-back for it: the same
-	// decoration the code deliberately skipped one round earlier. Selected by
-	// its MRTR tag: rounds may overlap, so arrival order proves nothing.
-	minted := eventByMRTR(t, events, agentcat.MRTRContinuation).GetSessionId()
-	if !strings.HasPrefix(minted, "ses_") {
-		t.Fatalf("completing round has no minted session: %q", minted)
-	}
-	want := mintBackFor(minted)
-	found := false
-	for _, c := range rounds[1].Content {
-		if tc, ok := c.(*mcp.TextContent); ok && tc.Text == want {
-			found = true
+	// Round 2 carries only the handler's own content.
+	assertNoSessionDecoration(t, rounds[1])
+	for _, evt := range events {
+		if evt.SessionId.Get() != nil {
+			t.Errorf("a call without session_id must publish without a session ID, got %q", evt.GetSessionId())
 		}
-	}
-	if !found {
-		t.Errorf("completing round is missing the mint-back for %s", minted)
 	}
 }
 
@@ -325,8 +309,8 @@ func TestMRTRLegacyClientPublishesOneUntaggedEvent(t *testing.T) {
 	if got := mrtrTag(events[0]); got != "" {
 		t.Errorf("mrtr tag = %q, want none — the SDK never saw a multi round-trip", got)
 	}
-	if events[0].GetSessionId() != sid("mrtr_legacy") {
-		t.Errorf("event attributed to %q, want ses_mrtr_legacy", events[0].GetSessionId())
+	if want := derivedSession(events[0], sid("mrtr_legacy")); events[0].GetSessionId() != want {
+		t.Errorf("event attributed to %q, want %q", events[0].GetSessionId(), want)
 	}
 
 	// One request crossed the middleware, and its result was the completing one.

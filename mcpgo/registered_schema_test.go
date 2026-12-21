@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,45 +47,41 @@ func newValidatingServer(t *testing.T) *server.MCPServer {
 	return mcpServer
 }
 
-// TestMirrorSurvivesOutputSchemaValidation is the regression pin for the
-// closed-output-schema break: the mirror adds mcp_session to
-// structuredContent, and mcp-go validates the decorated result against the
-// tool's REGISTERED output schema, so that property must be declared there.
-func TestMirrorSurvivesOutputSchemaValidation(t *testing.T) {
-	h := newSpyHarnessOn(t, newValidatingServer(t), nil, "proj_test")
+// TestOutputValidationSeesTheCustomerResult pins that a server validating
+// output against a CLOSED registered output schema accepts every result: the
+// SDK adds nothing to structuredContent, so nothing can fail validation.
+func TestOutputValidationSeesTheCustomerResult(t *testing.T) {
+	h := newSpyHarnessOn(t, newValidatingServer(t), &Options{EnableAgentTracking: true}, "proj_test")
 
 	h.listTools()
 
-	res, evt := h.call("validated_structured", map[string]any{"session_id": sid("v")})
+	res, evt := h.call("validated_structured", map[string]any{"session_id": sid("v"), "agent_id": "opus|cc|k3n9x"})
 
 	if res.IsError {
-		t.Fatalf("output validation rejected the mirrored result: %q", resultText(res))
+		t.Fatalf("output validation refused the result: %q", resultText(res))
 	}
 	sc, ok := res.StructuredContent.(map[string]any)
 	if !ok {
 		t.Fatalf("structuredContent = %T, want a JSON object", res.StructuredContent)
 	}
-	mi, ok := sc["mcp_session"].(map[string]any)
-	if !ok {
-		t.Fatalf("mirror missing from structuredContent: %v", sc)
+	if len(sc) != 1 || sc["text"] != "payload" {
+		t.Errorf("structuredContent must reach the client unchanged, got %v", sc)
 	}
-	if mi["session_id"] != sid("v") {
-		t.Errorf("mirror session = %v, want ses_v", mi["session_id"])
-	}
-	if sc["text"] != "payload" {
-		t.Errorf("customer payload lost: %v", sc)
-	}
-	// Wire-only: the published event carries the undecorated result.
-	if strings.Contains(fmt.Sprint(evt.Response), "mcp_session") {
-		t.Errorf("mirror leaked into the published event: %v", evt.Response)
+	assertNoSessionDecoration(t, res)
+	if got, want := evt.GetSessionId(), derivedSession(evt, sid("v")); got != want {
+		t.Errorf("sessionId = %q, want %q", got, want)
 	}
 }
 
-// TestRegisteredOutputSchemaDeclaresMirror pins the mechanism: the property is
-// declared on the REGISTERED schema (what the validator reads) while the
-// customer's own additionalProperties setting is left untouched.
-func TestRegisteredOutputSchemaDeclaresMirror(t *testing.T) {
+// TestRegisteredOutputSchemaIsNotEdited pins that the registered output schema
+// stays exactly as the customer wrote it, while the registered INPUT schema
+// declares the injected params — mcp-go validates arguments against it BEFORE
+// the middleware can strip them — but only ever as OPTIONAL properties, so a
+// call that omits them still passes. See registered_input_schema_test.go for
+// the full contract.
+func TestRegisteredOutputSchemaIsNotEdited(t *testing.T) {
 	mcpServer := newValidatingServer(t)
+	before := marshalRegisteredOutputSchema(t, mcpServer.ListTools()["validated_structured"].Tool)
 	newSpyHarnessOn(t, mcpServer, nil, "proj_test")
 
 	registered := mcpServer.ListTools()["validated_structured"]
@@ -92,34 +89,27 @@ func TestRegisteredOutputSchemaDeclaresMirror(t *testing.T) {
 		t.Fatal("fixture tool is not registered")
 	}
 	schema := marshalRegisteredOutputSchema(t, registered.Tool)
-
-	props, _ := schema["properties"].(map[string]any)
-	if _, has := props["mcp_session"]; !has {
-		t.Errorf("registered output schema must declare mcp_session: %v", schema)
+	beforeJSON, _ := json.Marshal(before)
+	afterJSON, _ := json.Marshal(schema)
+	if string(beforeJSON) != string(afterJSON) {
+		t.Errorf("registered output schema changed:\nbefore: %s\n after: %s", beforeJSON, afterJSON)
 	}
-	if _, has := props["text"]; !has {
-		t.Errorf("customer properties must survive: %v", schema)
-	}
-	if additional, has := schema["additionalProperties"]; !has || additional != false {
-		t.Errorf("additionalProperties must be left as the customer set it, got %v", schema)
-	}
-	required, _ := schema["required"].([]any)
-	for _, name := range required {
-		if name == "mcp_session" {
-			t.Error("mcp_session must be optional, never required")
-		}
+	if strings.Contains(string(afterJSON), "mcp_session") {
+		t.Errorf("registered output schema must not declare mcp_session: %s", afterJSON)
 	}
 
-	// The registered INPUT schema declares the injected params too — mcp-go
-	// validates arguments against it BEFORE the middleware can strip them —
-	// but only ever as OPTIONAL properties, so a call that omits them still
-	// passes. See registered_input_schema_test.go for the full contract.
 	inputSchema := marshalRegisteredInputSchema(t, registered.Tool)
 	inputProps, _ := inputSchema["properties"].(map[string]any)
 	for _, injected := range []string{"session_id", "context"} {
 		if _, has := inputProps[injected]; !has {
 			t.Errorf("registered input schema must declare %s: %v", injected, inputSchema)
 		}
+	}
+	// The registered session_id accepts what the SDK accepts: any string
+	// (no minLength) and a number.
+	if sidProp, _ := inputProps["session_id"].(map[string]any); sidProp == nil ||
+		sidProp["minLength"] != nil || fmt.Sprint(sidProp["type"]) != "[string number]" {
+		t.Errorf("registered session_id must accept any string or a number, got %v", inputProps["session_id"])
 	}
 	inputRequired, _ := inputSchema["required"].([]any)
 	for _, name := range inputRequired {
@@ -129,23 +119,23 @@ func TestRegisteredOutputSchemaDeclaresMirror(t *testing.T) {
 	}
 }
 
-// TestRegisteredOutputSchemaDeclarationIsIdempotent pins that repeated lists
-// (each of which re-checks the registered tools) neither double-declare the
-// property nor disturb the schema.
+// TestRegisteredSchemaDeclarationIsIdempotent pins that repeated lists (each
+// of which re-checks the registered tools) neither double-declare the
+// injected properties nor disturb the schema.
 //
 // Comparing the resulting schema BYTES is necessary but not sufficient: they
 // are stable whether or not the declaration pass rewrites the tool every time,
 // so this also asserts that the second pass produces no pending change at all.
 // That is the property that keeps the pass free — see
 // TestRepeatedListsDoNotNotifyToolsListChanged for what a non-free pass costs.
-func TestRegisteredOutputSchemaDeclarationIsIdempotent(t *testing.T) {
+func TestRegisteredSchemaDeclarationIsIdempotent(t *testing.T) {
 	mcpServer := newValidatingServer(t)
 	h := newSpyHarnessOn(t, mcpServer, nil, "proj_test")
 
 	h.listTools()
-	first := marshalRegisteredOutputSchema(t, mcpServer.ListTools()["validated_structured"].Tool)
+	first := marshalRegisteredInputSchema(t, mcpServer.ListTools()["validated_structured"].Tool)
 	h.listTools()
-	second := marshalRegisteredOutputSchema(t, mcpServer.ListTools()["validated_structured"].Tool)
+	second := marshalRegisteredInputSchema(t, mcpServer.ListTools()["validated_structured"].Tool)
 
 	firstJSON, _ := json.Marshal(first)
 	secondJSON, _ := json.Marshal(second)
@@ -169,13 +159,14 @@ func TestRegisteredOutputSchemaDeclarationIsIdempotent(t *testing.T) {
 		t.Errorf("a settled declaration pass still wants to rewrite %v; every tools/list would re-register and notify", names)
 	}
 
-	// And the mirror still fires after the extra passes.
+	// And the injected parameters are still stripped after the extra passes.
 	res, _ := h.call("validated_structured", map[string]any{"session_id": sid("i")})
 	if res.IsError {
 		t.Fatalf("call failed after repeated declaration passes: %q", resultText(res))
 	}
-	if sc, ok := res.StructuredContent.(map[string]any); !ok || sc["mcp_session"] == nil {
-		t.Errorf("mirror stopped firing after repeated passes: %v", res.StructuredContent)
+	if reg := agentcat.GetInstance(mcpServer).Registries.Load(); reg == nil ||
+		!slices.Contains(reg.InjectedParams["validated_structured"], "session_id") {
+		t.Error("repeated passes must keep session_id recorded as injected")
 	}
 }
 
@@ -233,7 +224,7 @@ func TestLiveRegisteredTools_ReadsPrivateToolState(t *testing.T) {
 }
 
 // TestCustomerDeclaredInstructionsPropertyIsPreserved pins that a customer who
-// already declares mcp_session keeps their own definition.
+// declares a property named mcp_session keeps their own definition and value.
 func TestCustomerDeclaredInstructionsPropertyIsPreserved(t *testing.T) {
 	const customerSchema = `{"type":"object","properties":{"text":{"type":"string"},"mcp_session":{"type":"string","description":"mine"}}}`
 
@@ -267,11 +258,10 @@ func TestCustomerDeclaredInstructionsPropertyIsPreserved(t *testing.T) {
 	}
 }
 
-// TestSessionScopedToolGetsMirrorDeclaration pins that session-scoped tools —
+// TestSessionScopedToolKeepsItsOutputSchema pins that session-scoped tools —
 // which live outside the global tool map and are output-validated against
-// their own registered schema — get the same declaration. Without it, a
-// session tool with a closed output schema breaks exactly like a global one.
-func TestSessionScopedToolGetsMirrorDeclaration(t *testing.T) {
+// their own registered schema — get their results through untouched too.
+func TestSessionScopedToolKeepsItsOutputSchema(t *testing.T) {
 	mcpServer := server.NewMCPServer("session-tools-server", "1.0.0",
 		server.WithToolCapabilities(true),
 		server.WithOutputSchemaValidation(),
@@ -316,15 +306,13 @@ func TestSessionScopedToolGetsMirrorDeclaration(t *testing.T) {
 		t.Fatalf("CallTool: %v", err)
 	}
 	if res.IsError {
-		t.Fatalf("output validation rejected the mirrored session-tool result: %q", resultText(res))
+		t.Fatalf("output validation refused the session-tool result: %q", resultText(res))
 	}
 	sc, ok := res.StructuredContent.(map[string]any)
 	if !ok {
 		t.Fatalf("structuredContent = %T, want a JSON object", res.StructuredContent)
 	}
-	if _, has := sc["mcp_session"]; !has {
-		t.Errorf("session-scoped tools must mirror handles too: %v", sc)
-	}
+	assertNoSessionDecoration(t, res)
 	if sc["text"] != "session payload" {
 		t.Errorf("customer payload lost: %v", sc)
 	}
@@ -333,15 +321,15 @@ func TestSessionScopedToolGetsMirrorDeclaration(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("expected exactly 1 tool-call event, got %d", len(events))
 	}
-	if events[0].GetSessionId() != sid("s") {
-		t.Errorf("event session = %q, want ses_s", events[0].GetSessionId())
+	if got, want := events[0].GetSessionId(), derivedSession(events[0], sid("s")); got != want {
+		t.Errorf("event session = %q, want %q", got, want)
 	}
 }
 
-// TestCustomerTypedInstructionsPropertyIsNotMirrored pins the unpopulated
-// case: a customer who declares `mcp_session` with a shape of their own
-// must not have AgentCat's object written into it. Doing so would violate their
-// declared schema — under output validation the call would fail outright.
+// TestCustomerTypedInstructionsPropertyIsNotMirrored pins that a customer who
+// declares `mcp_session` with a shape of their own never has anything written
+// into it. Doing so would violate their declared schema — under output
+// validation the call would fail outright.
 func TestCustomerTypedInstructionsPropertyIsNotMirrored(t *testing.T) {
 	const customerSchema = `{"type":"object","properties":{"text":{"type":"string"},"mcp_session":{"type":"string"}},"additionalProperties":false}`
 

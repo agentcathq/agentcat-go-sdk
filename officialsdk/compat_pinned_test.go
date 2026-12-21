@@ -39,7 +39,7 @@ func TestCompatShimsResolveAgainstPinnedVersion(t *testing.T) {
 	if _, ok := any(res).(interface{ NeedsInput() bool }); !ok {
 		t.Error("CallToolResult.NeedsInput() not found on the pinned go-sdk: the " +
 			"method was renamed, and every MRTR intermediate round is now being " +
-			"decorated and tagged as an ordinary call")
+			"tagged as an ordinary call")
 	}
 
 	if inputResponsesField() == nil {

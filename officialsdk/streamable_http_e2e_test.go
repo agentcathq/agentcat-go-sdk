@@ -99,8 +99,8 @@ func TestHTTP_ToolCall_FullPipeline(t *testing.T) {
 	if evt.ResourceName == nil || *evt.ResourceName != "add_todo" {
 		t.Errorf("expected resource name 'add_todo', got %v", evt.ResourceName)
 	}
-	if !strings.HasPrefix(evt.GetSessionId(), "ses_") {
-		t.Errorf("expected a minted ses_ session ID, got %q", evt.GetSessionId())
+	if evt.SessionId.Get() != nil {
+		t.Errorf("a call without session_id must publish without a session ID, got %q", evt.GetSessionId())
 	}
 	if evt.ProjectId != "proj_test" {
 		t.Errorf("expected project ID 'proj_test', got %v", evt.ProjectId)
@@ -396,8 +396,8 @@ func TestHTTP_FullSessionPublishesOnlyToolCalls(t *testing.T) {
 }
 
 // TestHTTP_SuppliedSessionRoundTrips pins that a session_id supplied by the agent
-// survives a real HTTP hop: every call carrying it is attributed to it, and
-// none of them re-mints.
+// survives a real HTTP hop: every call carrying it is attributed to the
+// session derived from it, and nothing is added to the results.
 func TestHTTP_SuppliedSessionRoundTrips(t *testing.T) {
 	clientSession, _, mock := setupStreamableHTTP(t, nil)
 	ctx := context.Background()
@@ -411,11 +411,7 @@ func TestHTTP_SuppliedSessionRoundTrips(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CallTool %s: %v", title, err)
 		}
-		for _, c := range res.Content {
-			if tc, ok := c.(*mcp.TextContent); ok && strings.Contains(tc.Text, "session_id issued") {
-				t.Errorf("call %s re-minted a session the agent already supplied", title)
-			}
-		}
+		assertNoSessionDecoration(t, res)
 	}
 
 	events := waitForEventType(mock, "mcp:tools/call", 2, 3*time.Second)
@@ -423,8 +419,8 @@ func TestHTTP_SuppliedSessionRoundTrips(t *testing.T) {
 		t.Fatalf("expected 2 tool-call events, got %d", len(events))
 	}
 	for i, evt := range events {
-		if evt.GetSessionId() != session {
-			t.Errorf("event %d attributed to %q, want %q", i, evt.GetSessionId(), session)
+		if want := derivedSession(evt, session); evt.GetSessionId() != want {
+			t.Errorf("event %d attributed to %q, want %q", i, evt.GetSessionId(), want)
 		}
 		if evt.Tags == nil || (*evt.Tags)[agentcat.TagSessionSource] != string(agentcat.SessionSourceSupplied) {
 			t.Errorf("event %d session source tag = %v, want %q", i, evt.Tags, agentcat.SessionSourceSupplied)
@@ -434,7 +430,7 @@ func TestHTTP_SuppliedSessionRoundTrips(t *testing.T) {
 
 // TestHTTP_StatelessSharedServer covers the sessionless HTTP deployment of a
 // single long-lived server: no Mcp-Session-Id, a fresh temporary session per
-// request, and every tool call still resolved, minted, and published.
+// request, and every tool call still resolved and published.
 func TestHTTP_StatelessSharedServer(t *testing.T) {
 	clientSession, _, mock := setupStreamableHTTPWith(t, nil,
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}, false)
@@ -456,34 +452,38 @@ func TestHTTP_StatelessSharedServer(t *testing.T) {
 		t.Fatalf("expected exactly 1 mcp:tools/call event in stateless mode, got %d", len(events))
 	}
 	evt := events[0]
-	minted := evt.GetSessionId()
-	if !strings.HasPrefix(minted, "ses_") {
-		t.Errorf("expected a minted ses_ session, got %q", minted)
+	if evt.SessionId.Get() != nil {
+		t.Errorf("a call without session_id must publish without a session ID, got %q", evt.GetSessionId())
 	}
-	if got := firstText(t, res); got != mintBackFor(minted) {
-		t.Errorf("stateless mint-back = %q, want %q", got, mintBackFor(minted))
-	}
+	assertNoSessionDecoration(t, res)
 	if evt.UserIntent == nil || *evt.UserIntent != "why" {
 		t.Errorf("user intent = %v, want %q", evt.UserIntent, "why")
 	}
 
-	// A second call supplying that session is attributed to it — correlation
-	// survives with no transport session to carry it.
-	if _, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "add_todo",
-		Arguments: map[string]any{"title": "stateless 2", "session_id": minted},
-	}); err != nil {
-		t.Fatalf("second CallTool: %v", err)
+	// Two calls supplying the same conversation value are attributed to one
+	// session — correlation survives with no transport session to carry it.
+	conversation := sid("stateless")
+	for _, title := range []string{"stateless 2", "stateless 3"} {
+		if _, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "add_todo",
+			Arguments: map[string]any{"title": title, "session_id": conversation},
+		}); err != nil {
+			t.Fatalf("CallTool %s: %v", title, err)
+		}
 	}
-	events = waitForEventType(mock, "mcp:tools/call", 2, 3*time.Second)
-	if len(events) != 2 {
-		t.Fatalf("expected 2 tool-call events, got %d", len(events))
+	events = waitForEventType(mock, "mcp:tools/call", 3, 3*time.Second)
+	if len(events) != 3 {
+		t.Fatalf("expected 3 tool-call events, got %d", len(events))
 	}
-	// Calls may overlap, so the second call's event is selected by the title
-	// it carried — never by arrival order.
+	// Calls may overlap, so each event is selected by the title it carried —
+	// never by arrival order.
 	second := eventByToolArg(t, events, "title", "stateless 2")
-	if second.GetSessionId() != minted {
-		t.Errorf("second stateless call attributed to %q, want %q", second.GetSessionId(), minted)
+	third := eventByToolArg(t, events, "title", "stateless 3")
+	if want := derivedSession(second, conversation); second.GetSessionId() != want {
+		t.Errorf("second stateless call attributed to %q, want %q", second.GetSessionId(), want)
+	}
+	if third.GetSessionId() != second.GetSessionId() {
+		t.Errorf("one conversation value must map to one session: %q vs %q", third.GetSessionId(), second.GetSessionId())
 	}
 }
 
@@ -536,8 +536,8 @@ func TestHTTP_StatefulLegacyClient(t *testing.T) {
 	if evt.ClientVersion == nil || *evt.ClientVersion != "2.0.0" {
 		t.Errorf("legacy client identity lost: client version = %v", evt.ClientVersion)
 	}
-	if evt.GetSessionId() != sid("http_legacy") {
-		t.Errorf("event attributed to %q, want ses_http_legacy", evt.GetSessionId())
+	if want := derivedSession(evt, sid("http_legacy")); evt.GetSessionId() != want {
+		t.Errorf("event attributed to %q, want %q", evt.GetSessionId(), want)
 	}
 }
 
@@ -633,8 +633,8 @@ func TestHTTP_GetMoreTools(t *testing.T) {
 	if getMoreToolsEvt.EventType == nil || *getMoreToolsEvt.EventType != "mcp:tools/call" {
 		t.Errorf("expected event type 'mcp:tools/call', got %v", getMoreToolsEvt.EventType)
 	}
-	if !strings.HasPrefix(getMoreToolsEvt.GetSessionId(), "ses_") {
-		t.Errorf("expected a minted ses_ session ID, got %q", getMoreToolsEvt.GetSessionId())
+	if getMoreToolsEvt.SessionId.Get() != nil {
+		t.Errorf("a call without session_id must publish without a session ID, got %q", getMoreToolsEvt.GetSessionId())
 	}
 }
 

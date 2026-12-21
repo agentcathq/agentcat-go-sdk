@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"go.agentcat.com/sdk/v2/internal/constants"
-	"go.agentcat.com/sdk/v2/internal/handles"
 	"go.agentcat.com/sdk/v2/internal/logging"
 )
 
@@ -24,16 +23,12 @@ var logger = logging.New()
 // passes through byte-for-byte and the adapter must not write anything back
 // over it.
 type NormalizedTool struct {
-	Name         string
-	InputSchema  *SchemaObject // nil when the tool declares no input schema
-	OutputSchema *SchemaObject // nil when absent or not a plain JSON object
+	Name        string
+	InputSchema *SchemaObject // nil when the tool declares no input schema
 
 	// InputSchemaOpaque marks a declared input schema the adapter could not
 	// parse. Build leaves the tool alone and records an empty registry entry.
 	InputSchemaOpaque bool
-
-	// OutputSchemaOpaque is InputSchemaOpaque for the output half.
-	OutputSchemaOpaque bool
 }
 
 // Config selects what Build injects. It is derived from Options once per
@@ -48,10 +43,9 @@ type Config struct {
 }
 
 // Registries record exactly what Build injected, per tool. They drive
-// argument stripping and structured-mirror gating.
+// argument stripping and session_id ownership.
 type Registries struct {
 	InjectedParams map[string][]string `json:"injectedParams"`
-	OutputInjected map[string]bool     `json:"outputInjected"`
 
 	// CustomerOwnedParams names, per tool, the injectable parameters the
 	// customer declared themselves — so Build left them alone.
@@ -113,7 +107,6 @@ func MergeRegistries(prev, next *Registries) *Registries {
 	}
 	merged := &Registries{
 		InjectedParams:      make(map[string][]string, len(prev.InjectedParams)+len(next.InjectedParams)),
-		OutputInjected:      make(map[string]bool, len(prev.OutputInjected)+len(next.OutputInjected)),
 		CustomerOwnedParams: make(map[string][]string, len(prev.CustomerOwnedParams)+len(next.CustomerOwnedParams)),
 	}
 	for name, params := range prev.InjectedParams {
@@ -122,20 +115,11 @@ func MergeRegistries(prev, next *Registries) *Registries {
 	for name, params := range prev.CustomerOwnedParams {
 		merged.CustomerOwnedParams[name] = params
 	}
-	for name, injected := range prev.OutputInjected {
-		merged.OutputInjected[name] = injected
-	}
 	for name, params := range next.InjectedParams {
 		merged.InjectedParams[name] = params
 		// Same per-tool replacement rule: a re-registered tool that no longer
 		// declares session_id must lose its recorded collision.
 		delete(merged.CustomerOwnedParams, name)
-		// A tool present in this list but no longer output-injected must lose
-		// its mirror gate, so the output half is keyed off the same names.
-		delete(merged.OutputInjected, name)
-	}
-	for name, injected := range next.OutputInjected {
-		merged.OutputInjected[name] = injected
 	}
 	for name, params := range next.CustomerOwnedParams {
 		merged.CustomerOwnedParams[name] = params
@@ -159,71 +143,38 @@ func stringParamSchema(description string) json.RawMessage {
 	return b
 }
 
-// sessionIDParamSchema is stringParamSchema plus the value pattern: the two
-// values the parameter accepts (start, or an issued ses_ ID) are
-// machine-checkable, so schema-enforcing clients reject invented or mangled
-// IDs before the call is ever sent.
+// sessionIDParamSchema is the advertised session_id property: a string with
+// minLength 8 and no pattern. minLength lives in the schema only — a
+// schema-validating client refuses a shorter value, while the SDK itself
+// accepts and hashes any non-empty value (and a finite number).
 func sessionIDParamSchema() json.RawMessage {
-	b, _ := json.Marshal(map[string]string{
+	b, _ := json.Marshal(map[string]any{
 		"type":        "string",
+		"minLength":   constants.SessionIDMinLength,
 		"description": constants.SessionIDParamDescription,
-		"pattern":     constants.SessionIDParamPattern,
 	})
 	return b
 }
 
-// Wire members and status enum values of the mcp_session mirror. The enum is
-// declared on the outputSchema fragment alongside MCPSessionStatusDescription.
-const (
-	mirrorStatusKey    = "status"
-	statusIssued       = "issued"
-	statusActive       = "active"
-	statusUnrecognized = "unrecognized"
-)
-
-// mcpSessionPropertySchema is the optional mcp_session property declared on
-// plain-object output schemas. Its description and its sub-properties are
-// mode-conditional, exactly mirroring what BuildMirror can put on the wire:
-// session_id and status exist only in prompted mode, agent_id only when agent
-// tracking is on. Property order: session_id, agent_id, status.
-func mcpSessionPropertySchema(cfg Config) json.RawMessage {
-	props := NewSchemaObject()
-	if !cfg.HookMode {
-		b, _ := json.Marshal(map[string]string{"type": "string", "description": constants.MCPSessionSessionIDDescription})
-		props.Set(constants.ParamSessionID, b)
-	}
-	if cfg.AgentTracking {
-		b, _ := json.Marshal(map[string]string{"type": "string", "description": constants.MCPSessionAgentIDDescription})
-		props.Set(constants.ParamAgentID, b)
-	}
-	if !cfg.HookMode {
-		b, _ := json.Marshal(map[string]any{
-			"type":        "string",
-			"enum":        []any{statusIssued, statusActive, statusUnrecognized},
-			"description": constants.MCPSessionStatusDescription,
-		})
-		props.Set(mirrorStatusKey, b)
-	}
-
-	description := constants.MCPSessionFieldDescription
-	if cfg.HookMode {
-		description = constants.MCPSessionFieldDescriptionHookMode
-	}
-
-	field := NewSchemaObject()
-	typeRaw, _ := json.Marshal("object")
-	field.Set("type", typeRaw)
-	descRaw, _ := json.Marshal(description)
-	field.Set("description", descRaw)
-	propsRaw, _ := json.Marshal(props)
-	field.Set("properties", propsRaw)
-	b, _ := json.Marshal(field)
+// RegisteredSessionIDParamSchema is the session_id property an adapter
+// declares on its library's own REGISTERED input schema, where the server
+// validates arguments before any middleware runs (mcp-go with
+// WithInputSchemaValidation). It accepts what the SDK accepts — any string
+// and a number — so server-side validation never rejects a value the SDK
+// would hash. Build recognises it as AgentCat's own, so the next tools/list
+// replaces it with the advertised form instead of treating it as the
+// customer's parameter.
+func RegisteredSessionIDParamSchema() json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"type":        []string{"string", "number"},
+		"description": constants.SessionIDParamDescription,
+	})
 	return b
 }
 
-// Build runs the pure injection pipeline. It never mutates its inputs and
-// never fails a tool list: problem tools pass through untouched with an
-// empty registry entry.
+// Build runs the pure injection pipeline over input schemas. It never mutates
+// its inputs and never fails a tool list: problem tools pass through untouched
+// with an empty registry entry. Output schemas are never edited.
 //
 // Build is IDEMPOTENT: Build(cfg, Build(cfg, tools)) == Build(cfg, tools). A
 // property already declared with byte-exactly the schema this pipeline would
@@ -238,7 +189,6 @@ func mcpSessionPropertySchema(cfg Config) json.RawMessage {
 func Build(cfg Config, tools []NormalizedTool) ([]NormalizedTool, *Registries) {
 	reg := &Registries{
 		InjectedParams:      make(map[string][]string, len(tools)),
-		OutputInjected:      make(map[string]bool),
 		CustomerOwnedParams: make(map[string][]string),
 	}
 	out := make([]NormalizedTool, 0, len(tools))
@@ -246,11 +196,9 @@ func Build(cfg Config, tools []NormalizedTool) ([]NormalizedTool, *Registries) {
 	for _, t := range tools {
 		injected := []string{}
 		result := NormalizedTool{
-			Name:               t.Name,
-			InputSchema:        t.InputSchema,
-			OutputSchema:       t.OutputSchema,
-			InputSchemaOpaque:  t.InputSchemaOpaque,
-			OutputSchemaOpaque: t.OutputSchemaOpaque,
+			Name:              t.Name,
+			InputSchema:       t.InputSchema,
+			InputSchemaOpaque: t.InputSchemaOpaque,
 		}
 
 		in := t.InputSchema
@@ -284,7 +232,7 @@ func Build(cfg Config, tools []NormalizedTool) ([]NormalizedTool, *Registries) {
 
 				if cfg.InjectHandles && !cfg.HookMode {
 					want := sessionIDParamSchema()
-					if claimProperty(props, constants.ParamSessionID, want) {
+					if claimProperty(props, constants.ParamSessionID, want, RegisteredSessionIDParamSchema()) {
 						props.Set(constants.ParamSessionID, want)
 						injected = append(injected, constants.ParamSessionID)
 						required = appendUnique(required, constants.ParamSessionID)
@@ -334,20 +282,6 @@ func Build(cfg Config, tools []NormalizedTool) ([]NormalizedTool, *Registries) {
 			}
 		}
 
-		// Output declaration only when at least one handle is injectable. In
-		// hook mode with agent tracking off the mcp_session fragment would
-		// declare no properties and BuildMirror can never produce a payload,
-		// so the field is not declared at all — matching the TypeScript and
-		// Python SDKs, which skip the handle pass entirely there.
-		if cfg.InjectHandles && (!cfg.HookMode || cfg.AgentTracking) {
-			if t.OutputSchemaOpaque {
-				logger.Warnf("inject: tool %q has an unreadable output schema; advertising it untouched and leaving mint-back content-only", t.Name)
-			} else if outSchema, did := injectOutput(cfg, t.Name, t.OutputSchema); did {
-				result.OutputSchema = outSchema
-				reg.OutputInjected[t.Name] = true
-			}
-		}
-
 		reg.InjectedParams[t.Name] = injected
 		out = append(out, result)
 	}
@@ -357,14 +291,23 @@ func Build(cfg Config, tools []NormalizedTool) ([]NormalizedTool, *Registries) {
 
 // claimProperty reports whether the pipeline may write want at name: either
 // nothing is declared there, or what is declared is byte-exactly the
-// pipeline's own value (see Build's idempotence contract). Anything else
-// belongs to the customer and is left alone.
-func claimProperty(props *SchemaObject, name string, want json.RawMessage) bool {
+// pipeline's own value — want, or one of the alternative forms an adapter
+// declares on a registered schema (see Build's idempotence contract).
+// Anything else belongs to the customer and is left alone.
+func claimProperty(props *SchemaObject, name string, want json.RawMessage, alsoOurs ...json.RawMessage) bool {
 	existing, has := props.Get(name)
 	if !has {
 		return true
 	}
-	return sameJSON(existing, want)
+	if sameJSON(existing, want) {
+		return true
+	}
+	for _, alt := range alsoOurs {
+		if sameJSON(existing, alt) {
+			return true
+		}
+	}
+	return false
 }
 
 // sameJSON compares two JSON documents for semantic equality, so a value that
@@ -429,72 +372,6 @@ func parsePropsAndRequired(toolName string, in *SchemaObject) (*SchemaObject, []
 	return props, required, true
 }
 
-// injectOutput declares the optional mcp_session property on a plain-object
-// output schema. Returns (schema, false) untouched for absent, composed,
-// non-object, or customer-owned-key schemas. Output additionalProperties is
-// never modified: the declared property is what keeps validators happy.
-func injectOutput(cfg Config, toolName string, out *SchemaObject) (*SchemaObject, bool) {
-	if out == nil {
-		return nil, false
-	}
-	if isComposed(out) {
-		logger.Warnf("inject: tool %q has a composed output schema; mint-back stays content-only for it", toolName)
-		return out, false
-	}
-	if !permitsObject(out) {
-		// The mirror is written into structuredContent as a JSON object
-		// member, so a schema that declares a non-object result could never
-		// carry it. Declaring `properties` there would be meaningless at best
-		// and contract-breaking at worst.
-		logger.Warnf("inject: tool %q declares a non-object output schema; mint-back stays content-only for it", toolName)
-		return out, false
-	}
-	clone := out.Clone()
-	props := NewSchemaObject()
-	if raw, has := clone.Get("properties"); has {
-		parsed, err := ParseSchemaObject(raw)
-		if err != nil {
-			return out, false
-		}
-		props = parsed
-	}
-	want := mcpSessionPropertySchema(cfg)
-	if !claimProperty(props, constants.MCPSessionKey, want) {
-		// Customer data — it wins; skip.
-		return out, false
-	}
-	props.Set(constants.MCPSessionKey, want)
-	propsRaw, err := json.Marshal(props)
-	if err != nil {
-		return out, false
-	}
-	clone.Set("properties", propsRaw)
-	return clone, true
-}
-
-// permitsObject reports whether a schema's declared "type" allows a JSON
-// object instance. An absent type constrains nothing, so it qualifies; a type
-// union qualifies when "object" is one of its members.
-func permitsObject(s *SchemaObject) bool {
-	raw, has := s.Get("type")
-	if !has {
-		return true
-	}
-	var single string
-	if err := json.Unmarshal(raw, &single); err == nil {
-		return single == "object"
-	}
-	var union []string
-	if err := json.Unmarshal(raw, &union); err == nil {
-		for _, t := range union {
-			if t == "object" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // Strip returns a copy of args with only the params the registry says were
 // injected for this tool removed. With no registry at all (a call landed
 // before any list and rebuild failed), it strips all three injectable names
@@ -516,61 +393,4 @@ func Strip(toolName string, args map[string]any, reg *Registries) map[string]any
 		delete(out, p)
 	}
 	return out
-}
-
-// MirrorInput describes what the structured mirror may name for this call.
-// The resolution alone decides whether a session may be named, so the mirror
-// and the text block can never disagree about it.
-type MirrorInput struct {
-	Resolution handles.SessionResolution
-	AgentID    string // supplied agent_id verbatim; "" when absent
-}
-
-// BuildMirror assembles the mcp_session value mirrored into structuredContent
-// on every response: {session_id?, agent_id?, status?}. Returns nil when the
-// payload would be empty.
-//
-// session_id and status exist only in prompted mode. A session is echoable
-// only when it is one this SDK issued and the agent has a parameter to send it
-// back on; status pre-announces which of the schema's declared states this
-// response is in (issued / active / unrecognized). Hook mode carries agent_id
-// only: no parameter exists for the agent to echo, so there is no session
-// state to name. A foreign call (the session_id parameter belongs to the
-// customer's tool) is the same — the parameter is not ours to speak about, so
-// only agent_id is mirrored.
-func BuildMirror(in MirrorInput) map[string]any {
-	res := in.Resolution
-	m := map[string]any{}
-	if !res.HookMode && res.Source != handles.SessionSourceForeign {
-		switch res.Source {
-		case handles.SessionSourceMinted:
-			m[constants.ParamSessionID] = res.SessionID
-			m[mirrorStatusKey] = statusIssued
-		case handles.SessionSourceSupplied:
-			m[constants.ParamSessionID] = res.SessionID
-			m[mirrorStatusKey] = statusActive
-		case handles.SessionSourceInvalid:
-			// No session_id key: echoing back a value this server rejected
-			// would confirm an ID it never issued.
-			m[mirrorStatusKey] = statusUnrecognized
-		}
-	}
-	if in.AgentID != "" {
-		m[constants.ParamAgentID] = in.AgentID
-	}
-	if len(m) == 0 {
-		return nil
-	}
-	return m
-}
-
-// ShouldMirror gates the structured mirror on the output-injection registry:
-// only tools whose declared outputSchema we extended get the mirror —
-// except when no registry exists at all (rebuild failed), in which case the
-// client cannot be validating against a schema we know about, so mirror.
-func ShouldMirror(toolName string, reg *Registries) bool {
-	if reg == nil {
-		return true
-	}
-	return reg.OutputInjected[toolName]
 }

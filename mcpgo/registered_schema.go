@@ -15,28 +15,25 @@ import (
 	agentcat "go.agentcat.com/sdk/v2"
 )
 
-// declareRegisteredSchemas declares AgentCat's own properties on the
+// declareRegisteredSchemas declares AgentCat's own input properties on the
 // REGISTERED schemas of every tool the engine touches, so mcp-go's own
-// validators accept the calls and results AgentCat's advertised schemas ask
-// for. Both halves are needed, for symmetric reasons:
+// validator accepts the calls AgentCat's advertised schemas ask for.
 //
-//   - INPUT: mcp-go validates a call's arguments against the tool's registered
-//     input schema (server/server.go:1991) BEFORE any Use() middleware runs, so
-//     AgentCat cannot strip the injected parameters first. A server built with
-//     WithInputSchemaValidation plus a closed schema (WithStrictInputSchemaDefault,
-//     or mcp.WithSchemaAdditionalProperties(false)) would reject every call that
-//     carries session_id / agent_id / context — which is exactly what the advertised
-//     schema tells a schema-following agent to send. The parameters are declared
-//     OPTIONAL here and never added to the registered `required` list: a call that
-//     omits them must still succeed.
-//
-//   - OUTPUT: mcp-go validates a result against the registered output schema
-//     AFTER the middleware has run (server/server.go:2021), and
-//     mcp.WithOutputSchema[T] emits "additionalProperties": false, so the
-//     structured mirror needs `mcp_session` declared there.
+// mcp-go validates a call's arguments against the tool's registered input
+// schema (server/server.go:1991) BEFORE any Use() middleware runs, so AgentCat
+// cannot strip the injected parameters first. A server built with
+// WithInputSchemaValidation plus a closed schema (WithStrictInputSchemaDefault,
+// or mcp.WithSchemaAdditionalProperties(false)) would reject every call that
+// carries session_id / agent_id / context — which is exactly what the
+// advertised schema tells a schema-following agent to send. The parameters are
+// declared OPTIONAL here and never added to the registered `required` list: a
+// call that omits them must still succeed. session_id is declared in its
+// looser registered form (any string, or a number), so the server accepts
+// every value the SDK accepts.
 //
 // A declared property satisfies a closed schema, so `additionalProperties` is
-// deliberately left exactly as the customer set it on both halves.
+// deliberately left exactly as the customer set it. Output schemas are never
+// edited.
 //
 // This runs on every tools/list (tools can be registered after Track), so it
 // must be free when there is nothing to do: schemaDeclarations returns no
@@ -143,29 +140,17 @@ func declareSessionSchemas(ctx context.Context, mcpServer *server.MCPServer, cfg
 // The latter is the compare-and-set guard: a live entry that no longer matches
 // was re-registered by someone else and must not be clobbered.
 type schemaDeclaration struct {
-	name string
-
-	setInput  bool
+	name      string
 	fromInput []byte
 	rawInput  json.RawMessage
-
-	setOutput  bool
-	fromOutput []byte
-	rawOutput  json.RawMessage
 }
 
-// applyTo writes the declared halves onto a tool. mcp-go's Tool.MarshalJSON
-// errors when a structured and a raw schema are both set, so the structured
-// field is always cleared alongside.
+// applyTo writes the declared input schema onto a tool. mcp-go's
+// Tool.MarshalJSON errors when a structured and a raw schema are both set, so
+// the structured field is always cleared alongside.
 func (d schemaDeclaration) applyTo(tool *mcp.Tool) {
-	if d.setInput {
-		tool.InputSchema = mcp.ToolInputSchema{}
-		tool.RawInputSchema = d.rawInput
-	}
-	if d.setOutput {
-		tool.OutputSchema = mcp.ToolOutputSchema{}
-		tool.RawOutputSchema = d.rawOutput
-	}
+	tool.InputSchema = mcp.ToolInputSchema{}
+	tool.RawInputSchema = d.rawInput
 }
 
 // schemaDeclarations returns the pending changes for the tools whose
@@ -210,9 +195,8 @@ func schemaDeclarations(entries []server.ServerTool, cfg agentcat.InjectConfig) 
 			continue
 		}
 		decl := schemaDeclaration{
-			name:       nt.Name,
-			fromInput:  registeredInputBytes(entry.Tool),
-			fromOutput: registeredOutputBytes(entry.Tool),
+			name:      nt.Name,
+			fromInput: registeredInputBytes(entry.Tool),
 		}
 
 		// mcp-go's validator prefers RawInputSchema, and
@@ -221,18 +205,7 @@ func schemaDeclarations(entries []server.ServerTool, cfg agentcat.InjectConfig) 
 		// own value.
 		if raw, ok := registeredInputDeclaration(original[nt.Name], reg.InjectedParams[nt.Name], nt.InputSchema); ok &&
 			!bytes.Equal(raw, decl.fromInput) {
-			decl.setInput = true
 			decl.rawInput = raw
-		}
-
-		if reg.OutputInjected[nt.Name] && nt.OutputSchema != nil {
-			if raw, err := json.Marshal(nt.OutputSchema); err == nil && !bytes.Equal(raw, decl.fromOutput) {
-				decl.setOutput = true
-				decl.rawOutput = raw
-			}
-		}
-
-		if decl.setInput || decl.setOutput {
 			decls = append(decls, decl)
 		}
 	}
@@ -248,22 +221,6 @@ func registeredInputBytes(tool mcp.Tool) []byte {
 		return tool.RawInputSchema
 	}
 	raw, err := json.Marshal(tool.InputSchema)
-	if err != nil {
-		return nil
-	}
-	return raw
-}
-
-// registeredOutputBytes is registeredInputBytes for the output half. A tool
-// with no output schema at all renders as nil.
-func registeredOutputBytes(tool mcp.Tool) []byte {
-	if len(tool.RawOutputSchema) > 0 {
-		return tool.RawOutputSchema
-	}
-	if tool.OutputSchema.Type == "" {
-		return nil
-	}
-	raw, err := json.Marshal(tool.OutputSchema)
 	if err != nil {
 		return nil
 	}
@@ -314,8 +271,7 @@ func applyRegisteredDeclarations(mcpServer *server.MCPServer, decls []schemaDecl
 			// Only write when the live schema is still the one this
 			// declaration was derived from; otherwise something re-registered
 			// the tool and their version wins.
-			if !bytes.Equal(registeredInputBytes(current.Tool), decl.fromInput) ||
-				!bytes.Equal(registeredOutputBytes(current.Tool), decl.fromOutput) {
+			if !bytes.Equal(registeredInputBytes(current.Tool), decl.fromInput) {
 				continue
 			}
 			decl.applyTo(&current.Tool)
@@ -431,10 +387,10 @@ func locateToolState(s *server.MCPServer) (mu *sync.RWMutex, toolsPtr *map[strin
 // properties. It returns ok=false when there is nothing to add.
 //
 // The property schemas come from the engine's own output (`injectedSchema`),
-// which is what keeps the registered and advertised declarations byte-identical
-// — the engine re-asserts a property it recognises as its own, so the next
-// tools/list still records these parameters as injected and stripping keeps
-// working.
+// which keeps the registered and advertised declarations identical — except
+// session_id, which is declared in the engine's looser registered form. The
+// engine re-asserts both forms as its own, so the next tools/list still
+// records these parameters as injected and stripping keeps working.
 //
 // `required` and `additionalProperties` are copied from the customer's schema
 // untouched: requiring a parameter here would reject every call that omits it,
@@ -467,6 +423,11 @@ func registeredInputDeclaration(
 		declaration, has := advertisedProps.Get(name)
 		if !has || props.Has(name) {
 			continue
+		}
+		if name == agentcat.ParamSessionID {
+			// The advertised minLength is for clients only: the SDK accepts
+			// any non-empty string and a number, so the server must too.
+			declaration = agentcat.RegisteredSessionIDParamSchema()
 		}
 		props.Set(name, declaration)
 		added = true

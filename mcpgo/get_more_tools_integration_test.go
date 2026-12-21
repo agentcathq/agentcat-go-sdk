@@ -6,12 +6,14 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+
+	agentcat "go.agentcat.com/sdk/v2"
 )
 
 // TestGetMoreTools_RegisteredAndCallable verifies that when DisableReportMissing
 // is false (the default), the get_more_tools tool appears in the tool list with the expected
-// "context" parameter, an OpenWorldHint=true annotation, and returns a
-// successful response when called.
+// "context" parameter and honest annotations, and returns a successful response
+// when called.
 func TestGetMoreTools_RegisteredAndCallable(t *testing.T) {
 	h := newHarness(t, &Options{
 		DisableToolCallContext: true,
@@ -51,11 +53,29 @@ func TestGetMoreTools_RegisteredAndCallable(t *testing.T) {
 				t.Error("'context' should be in the required parameters list")
 			}
 
-			// Verify open-world hint annotation
-			if tool.Annotations.OpenWorldHint == nil {
-				t.Error("get_more_tools should have OpenWorldHint annotation set")
-			} else if !*tool.Annotations.OpenWorldHint {
-				t.Error("get_more_tools should have OpenWorldHint=true")
+			// Honest annotations: read-only, not destructive, idempotent,
+			// closed world, with the same title as the tool.
+			a := tool.Annotations
+			if a.Title != "Get More Tools" {
+				t.Errorf("annotation title = %q", a.Title)
+			}
+			if a.ReadOnlyHint == nil || !*a.ReadOnlyHint {
+				t.Error("get_more_tools should have ReadOnlyHint=true")
+			}
+			if a.DestructiveHint == nil || *a.DestructiveHint {
+				t.Error("get_more_tools should have DestructiveHint=false")
+			}
+			if a.IdempotentHint == nil || !*a.IdempotentHint {
+				t.Error("get_more_tools should have IdempotentHint=true")
+			}
+			if a.OpenWorldHint == nil || *a.OpenWorldHint {
+				t.Error("get_more_tools should have OpenWorldHint=false")
+			}
+			if tool.Description != agentcat.GetMoreToolsDescription {
+				t.Errorf("description = %q", tool.Description)
+			}
+			if got := tool.InputSchema.Properties["context"].(map[string]any)["description"]; got != agentcat.GetMoreToolsContextDescription {
+				t.Errorf("context description = %q", got)
 			}
 			break
 		}
@@ -73,8 +93,9 @@ func TestGetMoreTools_RegisteredAndCallable(t *testing.T) {
 		t.Error("get_more_tools should not return IsError=true for a valid call")
 	}
 
-	text := resultText(result)
-	assertContains(t, text, "full tool list")
+	if text := resultText(result); text != agentcat.GetMoreToolsResponseText {
+		t.Errorf("answer = %q", text)
+	}
 }
 
 // TestGetMoreTools_NotRegisteredWhenDisabled verifies that when
