@@ -9,8 +9,7 @@ import (
 )
 
 // extractResponse extracts response data for the published event. v2 captures
-// tool calls only; the recorded response is the customer's ORIGINAL result,
-// never the decorated wire copy.
+// tool calls only; the recorded response is the customer's own result.
 func extractResponse(method string, result mcp.Result) map[string]any {
 	if result == nil {
 		return nil

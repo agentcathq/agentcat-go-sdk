@@ -34,16 +34,16 @@
 // onto its own copies, and folds the returned Registries into the server's
 // AgentCatInstance. On tools/call it resolves handles with ResolveSessionHandle,
 // removes what the registries say it injected with StripToolArguments,
-// dispatches, decorates a COPY of the response with BuildMintBackText and
-// BuildHandleMirror (the wire only — the published event always carries the
-// customer's raw request and undecorated response), and publishes one event
-// built by NewToolCallEvent.
+// dispatches, returns the customer's result unchanged, and publishes one event
+// built by NewToolCallEvent, which derives the session ID from the agent's
+// conversation value once identify has run.
 package agentcat
 
 import (
 	"context"
 	"errors"
 	"os"
+	"time"
 
 	"go.agentcat.com/sdk/v2/internal/core"
 	"go.agentcat.com/sdk/v2/internal/diagnostics"
@@ -172,8 +172,9 @@ func Ptr[T any](v T) *T {
 // ── v2 handle primitives (integration API for adapters) ─────────────────────
 
 type (
-	// SessionSource records how a call's session ID was obtained: echoed by the
-	// agent, minted by this SDK, or derived from the customer's hook.
+	// SessionSource records how a call's session ID was obtained: derived from
+	// the agent's conversation value, omitted, derived from the customer's
+	// hook, or foreign.
 	SessionSource = handles.SessionSource
 
 	// SessionResolution is the outcome of one call's stateless session resolution.
@@ -181,54 +182,53 @@ type (
 )
 
 const (
-	// SessionSourceSupplied: the agent echoed a session_id argument.
+	// SessionSourceSupplied: the agent sent a usable conversation value as
+	// session_id. The session ID is derived from it when the event is built.
 	SessionSourceSupplied = handles.SessionSourceSupplied
-	// SessionSourceMinted: this SDK issued a fresh session for this call.
-	SessionSourceMinted = handles.SessionSourceMinted
+	// SessionSourceOmitted: no usable session_id (absent, empty, or the start
+	// word of the earlier handshake), or a hook that returned nothing. The
+	// event has no session ID and the AgentCat backend assigns the session.
+	SessionSourceOmitted = handles.SessionSourceOmitted
 	// SessionSourceHook: derived from the customer's ResolveSessionID callback.
 	SessionSourceHook = handles.SessionSourceHook
-	// SessionSourceInvalid: the agent sent a session_id this server never
-	// issued. The call publishes sessionless and the agent is told to re-send
-	// the real one.
-	SessionSourceInvalid = handles.SessionSourceInvalid
 	// SessionSourceForeign: the customer's own tool declares session_id, so
-	// AgentCat never injected one there. The call publishes sessionless and
-	// nothing is said to the agent about a parameter that is not ours.
+	// AgentCat never injected one there. The call publishes no session ID.
 	SessionSourceForeign = handles.SessionSourceForeign
 )
 
-// IsValidSessionID reports whether value is a session ID this SDK issued —
-// the ses_ prefix plus a 27-character base62 KSUID. Anything else was
-// invented by the agent or belongs to someone else, and is never adopted into
-// Event.SessionId, which both redaction hooks are exempt from.
-func IsValidSessionID(value string) bool { return handles.IsValidSessionID(value) }
-
-// MintSessionID returns a fresh random ses_-prefixed session ID.
-func MintSessionID() string { return handles.MintSessionID() }
-
 // DeriveSessionID maps a customer correlation ID (plus the project ID) onto a
-// stable ses_ session ID. Deterministic across processes, restarts, and every
-// AgentCat SDK: the same input always yields the same session.
+// stable ses_ session ID (hook mode). Deterministic across processes,
+// restarts, and every AgentCat SDK: the same input always yields the same
+// session.
 func DeriveSessionID(customerID, projectID string) string {
 	return handles.DeriveSessionID(customerID, projectID)
 }
 
+// DeriveConversationSessionID maps the conversation value an agent sent as
+// session_id onto a stable ses_ session ID, using the project ID, the given ID
+// of the actor that identify resolved for the call ("" when none) and the UTC
+// date of at. Deterministic across processes, restarts, and every AgentCat
+// SDK. NewToolCallEvent calls it; adapters do not need to.
+func DeriveConversationSessionID(value, projectID, actorID string, at time.Time) string {
+	return handles.DeriveConversationSessionID(value, projectID, actorID, at)
+}
+
 // ExtractHandle returns args[name] when it is a string with non-blank
-// content, VERBATIM (never trimmed or reformatted). It is shape-agnostic
-// because it is shared with agent_id, which this SDK never validates;
-// ResolveSessionHandle applies IsValidSessionID to the session handle.
+// content, VERBATIM (never trimmed or reformatted). Adapters use it for
+// agent_id, which this SDK never validates.
 func ExtractHandle(args map[string]any, name string) (string, bool) {
 	return handles.ExtractHandle(args, name)
 }
 
 // ResolveSessionHandle resolves the session for one call, statelessly. hook is
 // non-nil in hook mode (the adapter closes over the customer's ResolveSessionID),
-// in which case the supplied arguments are ignored entirely. Never fails: a
-// blank, errored, or panicking hook mints a session silently.
+// in which case the supplied arguments are ignored entirely. Never fails and
+// never creates a random session ID: a blank, errored, or panicking hook gives
+// source omitted and no session ID.
 //
 // sessionParamIsOurs comes from SessionParamIsOurs and must be computed from
 // registries the adapter has already loaded — resolve AFTER loading them.
-// Passing true for a tool the customer owns would adopt their value.
+// Passing true for a tool the customer owns would read their value.
 func ResolveSessionHandle(args map[string]any, hook func() (string, error), projectID string, sessionParamIsOurs bool) SessionResolution {
 	return handles.ResolveSessionHandle(args, hook, projectID, sessionParamIsOurs)
 }
@@ -238,16 +238,9 @@ func ResolveSessionHandle(args map[string]any, hook func() (string, error), proj
 // truncated to 200 bytes on a rune boundary.
 func ClampAgentID(v string) string { return handles.ClampAgentID(v) }
 
-// BuildMintBackText renders the leading text content block for one call, or
-// "" when there is nothing to say. It is the single decision
-// point for whether a call announces anything: minted announces the new
-// handle, invalid corrects the agent without issuing a replacement, and hook,
-// foreign and supplied say nothing. Adapters must not re-derive it.
-func BuildMintBackText(res SessionResolution) string { return handles.BuildMintBackText(res) }
-
 // SessionParamIsOurs reports whether the session_id argument on a call to
 // toolName is AgentCat's to read. A tool absent from the registries counts as
-// ours, so a call arriving before any tools/list is still validated.
+// ours, so a call arriving before any tools/list is still read.
 func SessionParamIsOurs(toolName string, reg *Registries) bool {
 	return injectSessionParamIsOurs(toolName, reg)
 }

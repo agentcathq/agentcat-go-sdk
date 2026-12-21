@@ -18,7 +18,7 @@ type probeResult struct {
 }
 
 // Vectors: {"text":"hi there"} is 19 bytes -> 6 tokens; "hello world" is 11
-// bytes -> 4. The structured mirror of the result must not count.
+// bytes -> 4.
 func TestToolCallEventsCarryTokenEstimates(t *testing.T) {
 	serverImpl := &mcp.Implementation{Name: "tokens-server", Version: "1.0.0"}
 	server := mcp.NewServer(serverImpl, nil)

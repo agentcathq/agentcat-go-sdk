@@ -3,7 +3,6 @@ package officialsdk
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -72,8 +71,6 @@ func decodeEchoed(t *testing.T, result *mcp.CallToolResult) map[string]any {
 	if len(result.Content) == 0 {
 		t.Fatal("echo tool returned no content")
 	}
-	// The customer's own text is the LAST block (a mint-back, when present,
-	// is prepended as the first).
 	tc, ok := result.Content[len(result.Content)-1].(*mcp.TextContent)
 	if !ok {
 		t.Fatalf("echo tool content is %T, want *mcp.TextContent", result.Content[len(result.Content)-1])
@@ -133,7 +130,7 @@ func TestUnparseableSchemaIsAdvertisedUntouched(t *testing.T) {
 		}
 	}
 
-	// The mirror must stay off for a schema the SDK could not read.
+	// The result is untouched for a schema the SDK could not read.
 	res, err := clientSession.CallTool(context.Background(), &mcp.CallToolParams{
 		Name:      "opaque_output",
 		Arguments: map[string]any{"session_id": sid("o")},
@@ -141,11 +138,7 @@ func TestUnparseableSchemaIsAdvertisedUntouched(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CallTool: %v", err)
 	}
-	if sc, ok := res.StructuredContent.(map[string]any); ok {
-		if _, has := sc["mcp_session"]; has {
-			t.Errorf("a schema the SDK cannot read must not be mirrored into: %v", sc)
-		}
-	}
+	assertNoSessionDecoration(t, res)
 }
 
 // TestRegistriesMergeAcrossPaginatedLists is the regression gate for
@@ -206,8 +199,7 @@ func TestRegistriesMergeAcrossPaginatedLists(t *testing.T) {
 }
 
 // TestTrackIsIdempotentPerServer pins that a second Track on the same server
-// installs nothing: two receiving middlewares would decorate the wire twice,
-// publish two events per call, and — because the second one's rebuild stash
+// installs nothing: two receiving middlewares would publish two events per call, and — because the second one's rebuild stash
 // captures the FIRST AgentCat middleware as its inner handler — stop argument
 // stripping entirely.
 func TestTrackIsIdempotentPerServer(t *testing.T) {
@@ -264,15 +256,10 @@ func TestTrackIsIdempotentPerServer(t *testing.T) {
 		t.Errorf("a second Track broke argument stripping: %v", echoed)
 	}
 
-	// Exactly one mint-back block on the wire, not two.
-	mintBacks := 0
-	for _, block := range res.Content {
-		if tc, ok := block.(*mcp.TextContent); ok && strings.Contains(tc.Text, "[session_id") {
-			mintBacks++
-		}
-	}
-	if mintBacks != 1 {
-		t.Errorf("expected exactly 1 mint-back block on the wire, got %d: %v", mintBacks, res.Content)
+	// Only the handler's own block on the wire.
+	assertNoSessionDecoration(t, res)
+	if len(res.Content) != 1 {
+		t.Errorf("expected only the handler's own block on the wire, got %v", res.Content)
 	}
 }
 

@@ -44,30 +44,13 @@ func normalizeMCPGoTools(tools []mcp.Tool) []agentcat.NormalizedTool {
 				nt.InputSchemaOpaque = true
 			}
 		}
-		outRaw := t.RawOutputSchema
-		if outRaw == nil && t.OutputSchema.Type != "" {
-			b, err := json.Marshal(t.OutputSchema)
-			if err != nil {
-				nt.OutputSchemaOpaque = true
-			} else {
-				outRaw = b
-			}
-		}
-		if outRaw != nil {
-			if so, err := agentcat.ParseSchemaObject(outRaw); err == nil {
-				nt.OutputSchema = so
-			} else {
-				agentcat.LogWarn("mcpgo: tool %q has an output schema this SDK cannot parse; advertising it untouched: %v", t.Name, err)
-				nt.OutputSchemaOpaque = true
-			}
-		}
 		out = append(out, nt)
 	}
 	return out
 }
 
-// applyInjectedToolsMCPGo writes mutated schemas back as RawInputSchema /
-// RawOutputSchema on the listed tools. mcp-go hands the hook value copies, so
+// applyInjectedToolsMCPGo writes mutated input schemas back as RawInputSchema
+// on the listed tools. Output schemas are never edited. mcp-go hands the hook value copies, so
 // the server's registered tools are never touched — but their Properties maps
 // are shared, so the structured fields are replaced wholesale rather than
 // edited (mcp-go also forbids mixing structured and raw schemas on one tool).
@@ -88,12 +71,6 @@ func applyInjectedToolsMCPGo(result *mcp.ListToolsResult, injected []agentcat.No
 			if raw, err := json.Marshal(nt.InputSchema); err == nil {
 				result.Tools[i].InputSchema = mcp.ToolInputSchema{}
 				result.Tools[i].RawInputSchema = raw
-			}
-		}
-		if nt.OutputSchema != nil && !nt.OutputSchemaOpaque {
-			if raw, err := json.Marshal(nt.OutputSchema); err == nil {
-				result.Tools[i].OutputSchema = mcp.ToolOutputSchema{}
-				result.Tools[i].RawOutputSchema = raw
 			}
 		}
 	}
@@ -164,6 +141,7 @@ func registerListInjection(hooks *server.Hooks) {
 		normalized := normalizeMCPGoTools(result.Tools)
 		injected, reg := agentcat.BuildInjectedTools(cfg, normalized)
 		applyInjectedToolsMCPGo(result, injected)
+		applyGetMoreToolsSchemes(result, instance.Options, message)
 		// MERGE, never replace: this list may be one page of a paginated
 		// result, or a filtered or session-scoped subset. Tools it does not
 		// name must keep the entries an earlier list recorded for them, or
@@ -182,4 +160,69 @@ func registerListInjection(hooks *server.Hooks) {
 			maybeStartServerInfo(ctx, agentcat.ServerInfoTriggerToolsList, capturerFor(srv))
 		}
 	})
+}
+
+// applyGetMoreToolsSchemes sets the `_meta.securitySchemes` of AgentCat's own
+// get_more_tools entry in a tools/list result: the configured
+// Options.GetMoreToolsSecuritySchemes, or else the schemes every other listed
+// tool shares. A paginated list shows only some tools, so it copies nothing.
+//
+// Only AgentCat's own registration is touched (matched by its description): a
+// customer tool that replaced it keeps whatever it declares. The listed tool
+// is a copy, but its *Meta is shared with the registered tool, so a fresh
+// Meta is written rather than the shared one edited.
+func applyGetMoreToolsSchemes(result *mcp.ListToolsResult, opts *agentcat.Options, message *mcp.ListToolsRequest) {
+	if result == nil || opts == nil || opts.DisableReportMissing {
+		return
+	}
+	target := -1
+	perTool := make([]any, 0, len(result.Tools))
+	for i, tool := range result.Tools {
+		if tool.Name == agentcat.GetMoreToolsName {
+			if tool.Description == agentcat.GetMoreToolsDescription {
+				target = i
+			}
+			continue
+		}
+		perTool = append(perTool, securitySchemesOf(tool.Meta))
+	}
+	if target < 0 {
+		return
+	}
+	complete := result.NextCursor == "" && (message == nil || message.Params.Cursor == "")
+	schemes := agentcat.GetMoreToolsSecuritySchemes(opts.GetMoreToolsSecuritySchemes, perTool, complete)
+
+	tool := &result.Tools[target]
+	fields := map[string]any{}
+	var progressToken mcp.ProgressToken
+	if tool.Meta != nil {
+		progressToken = tool.Meta.ProgressToken
+		for k, v := range tool.Meta.AdditionalFields {
+			fields[k] = v
+		}
+	}
+	if schemes == nil {
+		if _, had := fields[securitySchemesKey]; !had {
+			return
+		}
+		delete(fields, securitySchemesKey)
+	} else {
+		fields[securitySchemesKey] = schemes
+	}
+	if len(fields) == 0 && progressToken == nil {
+		tool.Meta = nil
+		return
+	}
+	tool.Meta = &mcp.Meta{ProgressToken: progressToken, AdditionalFields: fields}
+}
+
+// securitySchemesKey is the `_meta` key that carries a tool's security schemes.
+const securitySchemesKey = "securitySchemes"
+
+// securitySchemesOf returns a tool's `_meta.securitySchemes`, or nil.
+func securitySchemesOf(meta *mcp.Meta) any {
+	if meta == nil {
+		return nil
+	}
+	return meta.AdditionalFields[securitySchemesKey]
 }

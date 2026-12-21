@@ -77,8 +77,33 @@ func TestClosedInputSchemaAcceptsInjectedParams(t *testing.T) {
 	if evt.UserIntent == nil || *evt.UserIntent != "why" {
 		t.Errorf("event must record the captured intent, got %v", evt.UserIntent)
 	}
-	if evt.GetSessionId() != sid("abc") {
-		t.Errorf("event must be filed under the supplied session, got %q", evt.GetSessionId())
+	if got, want := evt.GetSessionId(), derivedSession(evt, sid("abc")); got != want {
+		t.Errorf("event must be filed under the session derived from the supplied value, got %q, want %q", got, want)
+	}
+}
+
+// TestValidatedInputAcceptsShortAndNumericSessionValues pins that mcp-go's own
+// input validation accepts every session_id the SDK accepts: the advertised
+// minLength is for clients only, and a Unix timestamp sent as a number counts.
+func TestValidatedInputAcceptsShortAndNumericSessionValues(t *testing.T) {
+	mcpServer := closedSchemaServer(t)
+	h := newSpyHarnessOn(t, mcpServer, DefaultOptions(), "proj_test")
+	h.listTools()
+
+	for _, c := range []struct {
+		value any
+		key   string
+	}{
+		{"ab", "ab"},
+		{1766361600, "1766361600"},
+	} {
+		result, evt := h.call("echo_args", map[string]any{"payload": "keep", "session_id": c.value, "context": "why"})
+		if result.IsError {
+			t.Fatalf("validated input refused session_id %v: %q", c.value, resultText(result))
+		}
+		if got, want := evt.GetSessionId(), derivedSession(evt, c.key); got != want {
+			t.Errorf("session_id %v: sessionId = %q, want %q", c.value, got, want)
+		}
 	}
 }
 

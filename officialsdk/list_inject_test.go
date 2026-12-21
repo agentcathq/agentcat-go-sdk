@@ -123,8 +123,9 @@ func TestListInjectionAddsHandlesAndRegistries(t *testing.T) {
 		t.Error("session_id must be required")
 	}
 	if sidProp, _ := props["session_id"].(map[string]any); sidProp == nil ||
-		sidProp["pattern"] != "^(start|ses_[0-9A-Za-z]{27})$" {
-		t.Errorf("session_id must declare its value pattern, got %v", props["session_id"])
+		sidProp["minLength"] != float64(8) || sidProp["type"] != "string" || sidProp["pattern"] != nil ||
+		sidProp["description"] != agentcat.SessionIDParamDescription {
+		t.Errorf("session_id must be a string with minLength 8 and no pattern, got %v", props["session_id"])
 	}
 	if !containsStr(required, "agent_id") {
 		t.Error("agent_id must be required when agent tracking is on")
@@ -299,7 +300,7 @@ func TestHandleToolsListLeavesSharedToolsUntouched(t *testing.T) {
 
 	result := &mcp.ListToolsResult{Tools: []*mcp.Tool{registered}}
 	instance := &agentcat.AgentCatInstance{Options: &agentcat.Options{}}
-	handleToolsList(result, instance, agentcat.BuildInjectConfig(instance.Options, false))
+	handleToolsList(nil, result, instance, agentcat.BuildInjectConfig(instance.Options, false))
 
 	if result.Tools[0] == registered {
 		t.Error("result must hold a copy, not the registered tool pointer")

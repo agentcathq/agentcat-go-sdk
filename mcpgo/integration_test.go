@@ -384,8 +384,7 @@ func TestErrorHandling_Integration(t *testing.T) {
 		t.Error("Expected error result content")
 	}
 
-	// Check if error message is present in result (resultText skips the
-	// SDK's own leading mint-back block).
+	// Check if error message is present in result.
 	if text := resultText(result); !strings.Contains(text, "not found") {
 		t.Errorf("Expected error message about not found, got: %s", text)
 	}

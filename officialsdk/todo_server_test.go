@@ -218,8 +218,8 @@ func createFullTestServer(t *testing.T) (*mcp.Server, *TodoStore) {
 
 	// Tool: structured_only — returns structuredContent and NO content blocks.
 	// The go-sdk normalizes the nil Content to an empty slice before the
-	// middleware sees the result, so this is the shape that proves the
-	// mint-back reaches structured-only tools (raw AddTool: no schema
+	// middleware sees the result, so this is the shape that proves such a
+	// result reaches the client unchanged (raw AddTool: no schema
 	// validation, no declared output schema).
 	server.AddTool(&mcp.Tool{
 		Name:        "structured_only",

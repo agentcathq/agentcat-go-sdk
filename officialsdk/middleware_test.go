@@ -2,7 +2,6 @@ package officialsdk
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -202,8 +201,6 @@ func TestMiddleware_ToolCall_CreatesEvent(t *testing.T) {
 	}
 	if tc, ok := result.Content[len(result.Content)-1].(*mcp.TextContent); ok {
 		// With mcp.AddTool(), the typed result struct is JSON-serialized.
-		// (The v2 mint-back block is prepended BEFORE the customer content,
-		// so the customer's text is the last block.)
 		if tc.Text != `{"text":"Hello, World!"}` {
 			t.Errorf("expected '{\"text\":\"Hello, World!\"}', got '%s'", tc.Text)
 		}
@@ -229,8 +226,8 @@ func TestMiddleware_ToolCall_CreatesEvent(t *testing.T) {
 	if evt.ResourceName == nil || *evt.ResourceName != "greet" {
 		t.Errorf("expected resource name 'greet', got %v", evt.ResourceName)
 	}
-	if !strings.HasPrefix(evt.GetSessionId(), "ses_") {
-		t.Errorf("expected a minted ses_ session ID, got %q", evt.GetSessionId())
+	if evt.SessionId.Get() != nil {
+		t.Errorf("a call without session_id must publish without a session ID, got %q", evt.GetSessionId())
 	}
 	if evt.ProjectId != "proj_test" {
 		t.Errorf("expected project ID 'proj_test', got %v", evt.ProjectId)
@@ -599,77 +596,6 @@ func TestMiddleware_GetMoreTools_NotRegisteredWhenDisabled(t *testing.T) {
 			t.Error("get_more_tools should NOT be registered when DisableReportMissing is true")
 			break
 		}
-	}
-}
-
-// TestStructuredContentAsMap pins the mirror's structuredContent conversion.
-// Typed mcp.AddTool stores structuredContent as json.RawMessage, so the
-// round-trip branch runs on every mirrored call: it must return an exact copy
-// of the customer's JSON object — numbers included — and must refuse anything
-// that is not a JSON object so the result is left untouched.
-func TestStructuredContentAsMap(t *testing.T) {
-	tests := []struct {
-		name   string
-		in     any
-		wantOK bool
-		want   string // canonical JSON of the returned map
-	}{
-		{name: "absent", in: nil, wantOK: false},
-		{name: "nil raw message", in: json.RawMessage(nil), wantOK: false},
-		{name: "map", in: map[string]any{"b": 2, "a": "x"}, wantOK: true, want: `{"a":"x","b":2}`},
-		{name: "empty map", in: map[string]any{}, wantOK: true, want: `{}`},
-		{name: "raw object", in: json.RawMessage(`{"text":"hi"}`), wantOK: true, want: `{"text":"hi"}`},
-		{name: "raw array", in: json.RawMessage(`[1,2,3]`), wantOK: false},
-		{name: "raw string", in: json.RawMessage(`"hello"`), wantOK: false},
-		{name: "raw number", in: json.RawMessage(`42`), wantOK: false},
-		{name: "raw null", in: json.RawMessage(`null`), wantOK: false},
-		{name: "raw invalid json", in: json.RawMessage(`{nope`), wantOK: false},
-		{name: "arbitrary value", in: struct {
-			N int `json:"n"`
-		}{N: 7}, wantOK: true, want: `{"n":7}`},
-		{
-			// The regression pin: float64 decoding would rewrite these as
-			// 9.007199254740992e+15 and friends — a changed VALUE, and
-			// schema-invalid against an "type":"integer" output schema.
-			name:   "large integers survive verbatim",
-			in:     json.RawMessage(`{"exact":9007199254740993,"id":1234567890123456789,"nested":{"huge":12345678901234567890},"ratio":1.5}`),
-			wantOK: true,
-			want:   `{"exact":9007199254740993,"id":1234567890123456789,"nested":{"huge":12345678901234567890},"ratio":1.5}`,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := structuredContentAsMap(tc.in)
-			if ok != tc.wantOK {
-				t.Fatalf("ok = %v, want %v (got %v)", ok, tc.wantOK, got)
-			}
-			if !tc.wantOK {
-				if got != nil {
-					t.Errorf("non-object input must return a nil map, got %v", got)
-				}
-				return
-			}
-			raw, err := json.Marshal(got)
-			if err != nil {
-				t.Fatalf("re-marshal converted map: %v", err)
-			}
-			if string(raw) != tc.want {
-				t.Errorf("converted map = %s, want %s", raw, tc.want)
-			}
-		})
-	}
-
-	// The map branch must hand back a COPY: the caller writes the mirror key
-	// into the returned map, and the customer's own result must not change.
-	orig := map[string]any{"a": 1}
-	got, ok := structuredContentAsMap(orig)
-	if !ok {
-		t.Fatal("map input must convert")
-	}
-	got["mcp_session"] = "mirror"
-	if _, leaked := orig["mcp_session"]; leaked {
-		t.Error("conversion must copy: the customer's structuredContent was mutated")
 	}
 }
 

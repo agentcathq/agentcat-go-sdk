@@ -3,8 +3,8 @@
 //
 // It installs receiving middleware on an mcp.Server that injects session/agent
 // handles and the context parameter into advertised tool schemas, resolves
-// handles statelessly on every tools/call, mints session IDs back to the agent
-// on the wire, and publishes one mcp:tools/call event per call to AgentCat.
+// handles statelessly on every tools/call, and publishes one mcp:tools/call
+// event per call to AgentCat. Tool results reach the client unchanged.
 package officialsdk
 
 import (
@@ -25,8 +25,18 @@ type (
 	CustomEventData  = agentcat.CustomEventData
 	ExporterConfig   = agentcat.ExporterConfig
 
+	// ToolSecurityScheme is one entry of a tool's `_meta.securitySchemes`;
+	// see Options.GetMoreToolsSecuritySchemes.
+	ToolSecurityScheme = agentcat.ToolSecurityScheme
+
 	// Event is the published event as the RedactEvent hook sees it.
 	Event = agentcat.Event
+)
+
+// Security scheme types for ToolSecurityScheme.Type.
+const (
+	SecuritySchemeNoAuth = agentcat.SecuritySchemeNoAuth
+	SecuritySchemeOAuth2 = agentcat.SecuritySchemeOAuth2
 )
 
 // MCPcatInstance is the former name of AgentCatInstance.
@@ -40,14 +50,24 @@ type Options struct {
 	// tool from being registered. By default (false) the tool is added.
 	DisableReportMissing bool
 
+	// GetMoreToolsSecuritySchemes is the `_meta.securitySchemes` that the
+	// get_more_tools tool declares: the sign-in and OAuth scopes a client
+	// needs before it calls the tool. Use the schemes
+	// of your least privileged tool, for example
+	// []ToolSecurityScheme{{Type: SecuritySchemeOAuth2, Scopes: []string{"read"}}},
+	// or {{Type: SecuritySchemeNoAuth}} when the tool needs no sign-in. When
+	// nil and all of your other tools declare the same `_meta.securitySchemes`,
+	// AgentCat copies them; otherwise get_more_tools declares none.
+	GetMoreToolsSecuritySchemes []ToolSecurityScheme
+
 	// DisableToolCallContext, when true, prevents the "context" parameter from
 	// being injected into existing tools. By default (false) it is added.
 	DisableToolCallContext bool
 
 	// DisableTracing, when true, prevents any events from being published to
 	// AgentCat and suppresses handle injection: no session_id or agent_id
-	// parameter is added to any tool and no mint-back is written to the wire,
-	// because there is nothing left to correlate. The "context" parameter and
+	// parameter is added to any tool, because there is nothing left to
+	// correlate. The "context" parameter and
 	// the get_more_tools tool still honor their own flags.
 	DisableTracing bool
 
@@ -75,9 +95,9 @@ type Options struct {
 	// the agent — you own session correlation. The returned string is
 	// deterministically derived (with the project ID) into a ses_ session ID,
 	// so the same value always maps to the same session across processes,
-	// restarts, and languages. Return "" or an error to mint a random session
-	// silently for that call. The hook runs on every tool call; keep it
-	// cheap.
+	// restarts, and languages. After "" or an error, the event has no session
+	// ID and AgentCat assigns the session. The hook runs on every tool call;
+	// keep it cheap.
 	ResolveSessionID func(ctx context.Context, req mcp.Request) (string, error)
 
 	// Debug enables debug logging to ~/agentcat.log. When false, no logging occurs.
@@ -204,8 +224,7 @@ func Track(mcpServer *mcp.Server, projectID string, opts *Options) (func(context
 	}
 
 	// Track is idempotent per server: a second call must not install a second
-	// receiving middleware. Two would put two mint-back blocks on every wire
-	// response and publish two events per call — and worse, the second one's
+	// receiving middleware. Two would publish two events per call — and worse, the second one's
 	// rebuild stash would capture the FIRST AgentCat middleware as its inner
 	// handler, so a rebuild would return already-injected tools, the engine
 	// would re-assert rather than inject, and argument stripping would stop
@@ -218,17 +237,18 @@ func Track(mcpServer *mcp.Server, projectID string, opts *Options) (func(context
 	apiBaseURL := agentcat.ResolveAPIBaseURL(opts.APIBaseURL)
 
 	coreOpts := &agentcat.Options{
-		DisableReportMissing:       opts.DisableReportMissing,
-		DisableToolCallContext:     opts.DisableToolCallContext,
-		DisableTracing:             opts.DisableTracing,
-		CustomContextDescription:   opts.CustomContextDescription,
-		EnableAgentTracking:        opts.EnableAgentTracking,
-		Debug:                      opts.Debug,
-		RedactSensitiveInformation: opts.RedactSensitiveInformation,
-		RedactEvent:                opts.RedactEvent,
-		DisableDiagnostics:         opts.DisableDiagnostics,
-		APIBaseURL:                 apiBaseURL,
-		Exporters:                  opts.Exporters,
+		DisableReportMissing:        opts.DisableReportMissing,
+		GetMoreToolsSecuritySchemes: opts.GetMoreToolsSecuritySchemes,
+		DisableToolCallContext:      opts.DisableToolCallContext,
+		DisableTracing:              opts.DisableTracing,
+		CustomContextDescription:    opts.CustomContextDescription,
+		EnableAgentTracking:         opts.EnableAgentTracking,
+		Debug:                       opts.Debug,
+		RedactSensitiveInformation:  opts.RedactSensitiveInformation,
+		RedactEvent:                 opts.RedactEvent,
+		DisableDiagnostics:          opts.DisableDiagnostics,
+		APIBaseURL:                  apiBaseURL,
+		Exporters:                   opts.Exporters,
 	}
 
 	instance := &agentcat.AgentCatInstance{

@@ -17,9 +17,9 @@ func TestCompatShimsResolveAgainstPinnedVersion(t *testing.T) {
 			"predates v0.56.0, or the field was renamed and setRawArguments is now " +
 			"silently doing nothing")
 	}
-	if rawStructuredField() == nil {
-		t.Error("mcp.CallToolResult.RawStructuredContent not found: either the pinned " +
-			"mcp-go predates v0.56.0, or the field was renamed and " +
-			"clearRawStructuredContent is now silently doing nothing")
+	if toolTitleField() == nil {
+		t.Error("mcp.Tool.Title not found: either the pinned mcp-go predates " +
+			"v0.54.0, or the field was renamed and setToolTitle is now silently " +
+			"doing nothing")
 	}
 }

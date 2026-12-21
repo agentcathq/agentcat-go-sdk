@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"log"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -212,19 +211,15 @@ func TestStdio_FullSessionPublishesOnlyToolCalls(t *testing.T) {
 }
 
 // TestStdio_SuppliedSessionRoundTrips pins that a session_id supplied by the agent
-// survives a real stdio hop: every call carrying it is attributed to it, and
-// none of them re-mints.
+// survives a real stdio hop: every call carrying it is attributed to the
+// session derived from it, and nothing is added to the results.
 func TestStdio_SuppliedSessionRoundTrips(t *testing.T) {
 	mcpClient, mock := setupSpyStdio(t, nil)
 
 	session := sid("stdio_supplied")
 	for _, title := range []string{"first", "second"} {
 		result := callSpyTool(t, mcpClient, "add_todo", map[string]any{"title": title, "session_id": session})
-		for _, c := range result.Content {
-			if tc, ok := c.(mcp.TextContent); ok && strings.Contains(tc.Text, "session_id issued") {
-				t.Errorf("call %s re-minted a session the agent already supplied", title)
-			}
-		}
+		assertNoSessionDecoration(t, result)
 	}
 
 	mock.waitForEvents(2, 3*time.Second)
@@ -233,8 +228,8 @@ func TestStdio_SuppliedSessionRoundTrips(t *testing.T) {
 		t.Fatalf("expected 2 tool-call events, got %d", len(events))
 	}
 	for i, evt := range events {
-		if evt.GetSessionId() != session {
-			t.Errorf("event %d attributed to %q, want %q", i, evt.GetSessionId(), session)
+		if want := derivedSession(evt, session); evt.GetSessionId() != want {
+			t.Errorf("event %d attributed to %q, want %q", i, evt.GetSessionId(), want)
 		}
 		if evt.ClientName == nil || *evt.ClientName != "spy-stdio-client" {
 			t.Errorf("event %d lost the per-request client identity: %v", i, evt.ClientName)

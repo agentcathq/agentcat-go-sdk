@@ -23,7 +23,7 @@ import (
 //     is not lost — it is derived the way v1 derived it.
 //   - MRTR is NOT recoverable, and must not be. Multi-round-trip did not exist
 //     before the 2026-07-28 protocol, so on an older go-sdk there are no
-//     intermediate rounds to tag or to suppress mint-back for. Reporting
+//     intermediate rounds to tag. Reporting
 //     "no MRTR" there is the truth, not a compromise.
 //
 // compat_test.go pins the detection against the pinned version, so an upstream
@@ -112,9 +112,8 @@ func clientInfoFromMeta(params *mcp.CallToolParamsRaw) *mcp.Implementation {
 // awaiting client input. Always false before go-sdk v1.7.0, where the protocol
 // had no such round.
 //
-// This gates more than a tag: an intermediate round must NOT carry mint-back
-// text or the structured mirror, because the completing round carries them.
-// False is the correct answer on versions that cannot produce one.
+// It gates the agentcat_mrtr tag. False is the correct answer on versions
+// that cannot produce such a round.
 func resultNeedsInput(res *mcp.CallToolResult) bool {
 	if res == nil {
 		return false

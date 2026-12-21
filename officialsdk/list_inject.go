@@ -37,25 +37,14 @@ func normalizeOfficialTools(tools []*mcp.Tool) []agentcat.NormalizedTool {
 				nt.InputSchemaOpaque = true
 			}
 		}
-		if t.OutputSchema != nil {
-			raw, err := json.Marshal(t.OutputSchema)
-			if err != nil {
-				agentcat.LogWarn("officialsdk: tool %q has an output schema this SDK cannot marshal; advertising it untouched: %v", t.Name, err)
-				nt.OutputSchemaOpaque = true
-			} else if so, err := agentcat.ParseSchemaObject(raw); err == nil {
-				nt.OutputSchema = so
-			} else {
-				agentcat.LogWarn("officialsdk: tool %q has an output schema this SDK cannot parse; advertising it untouched: %v", t.Name, err)
-				nt.OutputSchemaOpaque = true
-			}
-		}
 		out = append(out, nt)
 	}
 	return out
 }
 
-// applyInjectedTools writes the engine's mutated schemas back onto COPIES of
-// the listed tools; the server's registered tools are never touched.
+// applyInjectedTools writes the engine's mutated input schemas back onto
+// COPIES of the listed tools; the server's registered tools are never touched.
+// Output schemas are never edited.
 //
 // A tool whose schema the engine could not read is left exactly as the
 // customer wrote it: writing anything back over it would destroy their
@@ -72,9 +61,6 @@ func applyInjectedTools(result *mcp.ListToolsResult, injected []agentcat.Normali
 			if nt.InputSchema != nil && !nt.InputSchemaOpaque {
 				cp.InputSchema = nt.InputSchema // SchemaObject marshals in order
 			}
-			if nt.OutputSchema != nil && !nt.OutputSchemaOpaque {
-				cp.OutputSchema = nt.OutputSchema
-			}
 		}
 		newTools[i] = &cp
 	}
@@ -83,7 +69,7 @@ func applyInjectedTools(result *mcp.ListToolsResult, injected []agentcat.Normali
 
 // handleToolsList runs the injection pipeline on a tools/list result and
 // folds the registries into the instance. Panic-safe wrapper is the caller.
-func handleToolsList(result mcp.Result, instance *agentcat.AgentCatInstance, cfg agentcat.InjectConfig) {
+func handleToolsList(req mcp.Request, result mcp.Result, instance *agentcat.AgentCatInstance, cfg agentcat.InjectConfig) {
 	listResult, ok := result.(*mcp.ListToolsResult)
 	if !ok || instance == nil {
 		return
@@ -91,6 +77,7 @@ func handleToolsList(result mcp.Result, instance *agentcat.AgentCatInstance, cfg
 	normalized := normalizeOfficialTools(listResult.Tools)
 	injected, reg := agentcat.BuildInjectedTools(cfg, normalized)
 	applyInjectedTools(listResult, injected)
+	applyGetMoreToolsSchemes(listResult, instance.Options, req)
 	// MERGE, never replace: with ServerOptions.PageSize set, this list is one
 	// page. Tools it does not name must keep the entries an earlier page
 	// recorded for them, or their injected arguments stop being stripped.
@@ -139,4 +126,60 @@ func stashRebuild(instance *agentcat.AgentCatInstance, target *rebuildTarget) {
 		}
 		return normalizeOfficialTools(listResult.Tools), nil
 	}
+}
+
+// securitySchemesKey is the `_meta` key that carries a tool's security schemes.
+const securitySchemesKey = "securitySchemes"
+
+// applyGetMoreToolsSchemes sets the `_meta.securitySchemes` of AgentCat's own
+// get_more_tools entry in a tools/list result: the configured
+// Options.GetMoreToolsSecuritySchemes, or else the schemes every other listed
+// tool shares. A paginated list shows only some tools, so it copies nothing.
+//
+// Only AgentCat's own registration is touched (matched by its description): a
+// customer tool that replaced it keeps whatever it declares. applyInjectedTools
+// already copied each listed tool, but the copy still shares its Meta map with
+// the registered tool, so a fresh map is written rather than the shared one
+// edited.
+func applyGetMoreToolsSchemes(result *mcp.ListToolsResult, opts *agentcat.Options, req mcp.Request) {
+	if result == nil || opts == nil || opts.DisableReportMissing {
+		return
+	}
+	var target *mcp.Tool
+	perTool := make([]any, 0, len(result.Tools))
+	for _, tool := range result.Tools {
+		if tool == nil {
+			continue
+		}
+		if tool.Name == agentcat.GetMoreToolsName {
+			if tool.Description == agentcat.GetMoreToolsDescription {
+				target = tool
+			}
+			continue
+		}
+		perTool = append(perTool, tool.Meta[securitySchemesKey])
+	}
+	if target == nil {
+		return
+	}
+	cursor := ""
+	if lr, ok := req.(*mcp.ListToolsRequest); ok && lr != nil && lr.Params != nil {
+		cursor = lr.Params.Cursor
+	}
+	complete := result.NextCursor == "" && cursor == ""
+	schemes := agentcat.GetMoreToolsSecuritySchemes(opts.GetMoreToolsSecuritySchemes, perTool, complete)
+
+	meta := make(mcp.Meta, len(target.Meta)+1)
+	for k, v := range target.Meta {
+		meta[k] = v
+	}
+	if schemes == nil {
+		delete(meta, securitySchemesKey)
+	} else {
+		meta[securitySchemesKey] = schemes
+	}
+	if len(meta) == 0 {
+		meta = nil
+	}
+	target.Meta = meta
 }

@@ -3,7 +3,6 @@ package officialsdk
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -68,61 +67,41 @@ func sessionSourceTag(t *testing.T, evt *agentcat.Event) string {
 	return (*evt.Tags)["agentcat_session_id_source"]
 }
 
-// TestInvalidSessionPublishesSessionless is the core of the trust model: a
-// session_id this server never issued is not adopted into Event.SessionId,
-// which is exempt from both redaction hooks. The raw value must still reach
-// the recorded arguments, where redaction CAN reach it.
-func TestInvalidSessionPublishesSessionless(t *testing.T) {
-	server, _, mock := createFullTestServerWithTracking(t, nil)
-	cs := connectClient(t, server)
+// TestAnyValueIsAConversationValue pins one-step sessions: whatever the
+// agent sends is hashed into the session ID, never adopted verbatim (so a
+// secret sent by mistake never becomes Event.SessionId, which both redaction
+// hooks are exempt from). The raw value still reaches the recorded arguments,
+// where redaction CAN reach it, and the clamped key tag.
+func TestAnyValueIsAConversationValue(t *testing.T) {
+	for _, value := range []string{"fix-login-bug", "sk_live_not_a_session", "ses_2c4WrzCvn46X8P0oaqtxlQzqn5b"} {
+		t.Run(value, func(t *testing.T) {
+			server, _, mock := createFullTestServerWithTracking(t, nil)
+			cs := connectClient(t, server)
+			res, evt := callToolOn(t, cs, mock, "add_todo", map[string]any{
+				"title": "hi", "session_id": value, "context": "a conversation value",
+			})
 
-	const forged = "sk_live_not_a_session"
-	res, evt := callToolOn(t, cs, mock, "add_todo", map[string]any{
-		"title":      "hi",
-		"session_id": forged,
-		"context":    "trying a made-up handle",
-	})
-
-	if evt.SessionId.Get() != nil {
-		t.Errorf("sessionId = %q; a value this server never issued must not be adopted", evt.GetSessionId())
-	}
-	if got := sessionSourceTag(t, evt); got != "invalid" {
-		t.Errorf("session source tag = %q, want invalid", got)
-	}
-	// The forged value is still recorded where redaction can scrub it.
-	args, _ := evt.Parameters["arguments"].(map[string]any)
-	if args["session_id"] != forged {
-		t.Errorf("raw arguments must still record what the agent sent, got %v", args)
-	}
-	// The agent is corrected on the wire...
-	if got := firstText(t, res); !strings.Contains(got, "[session_id unrecognized") {
-		t.Errorf("the agent was not corrected; first content = %q", got)
-	}
-	// ...and the correction never reaches the published event.
-	if resp := fmt.Sprint(evt.Response); strings.Contains(resp, "unrecognized") {
-		t.Errorf("the correction leaked into the published event: %s", resp)
-	}
-	// It must hand out NO replacement handle.
-	if strings.Contains(firstText(t, res), "ses_") {
-		t.Error("the correction must not issue a replacement handle")
-	}
-}
-
-// A well-formed handle is still trusted verbatim, so the rejection above is a
-// genuine discriminator rather than a blanket refusal.
-func TestValidSuppliedSessionIsStillTrusted(t *testing.T) {
-	server, _, mock := createFullTestServerWithTracking(t, nil)
-	cs := connectClient(t, server)
-
-	want := sid("parent")
-	_, evt := callToolOn(t, cs, mock, "add_todo", map[string]any{
-		"title": "hi", "session_id": want, "context": "echoing the issued handle",
-	})
-	if evt.GetSessionId() != want {
-		t.Errorf("sessionId = %q, want %q", evt.GetSessionId(), want)
-	}
-	if got := sessionSourceTag(t, evt); got != "supplied" {
-		t.Errorf("session source tag = %q, want supplied", got)
+			if got, want := evt.GetSessionId(), derivedSession(evt, value); got != want {
+				t.Errorf("sessionId = %q, want the derived %q", got, want)
+			}
+			if evt.GetSessionId() == value {
+				t.Error("the value must be hashed, never adopted")
+			}
+			if got := sessionSourceTag(t, evt); got != "supplied" {
+				t.Errorf("session source tag = %q, want supplied", got)
+			}
+			if got := (*evt.Tags)["agentcat_session_key"]; got != value {
+				t.Errorf("session key tag = %q, want %q", got, value)
+			}
+			if got := (*evt.Tags)["agentcat_session_version"]; got != "2" {
+				t.Errorf("session version tag = %q, want 2", got)
+			}
+			args, _ := evt.Parameters["arguments"].(map[string]any)
+			if args["session_id"] != value {
+				t.Errorf("raw arguments must still record what the agent sent, got %v", args)
+			}
+			assertNoSessionDecoration(t, res)
+		})
 	}
 }
 
@@ -153,11 +132,8 @@ func TestCustomerOwnedSessionParamIsForeign(t *testing.T) {
 	if got := sessionSourceTag(t, evt); got != "foreign" {
 		t.Errorf("session source tag = %q, want foreign", got)
 	}
-	// Silence: no correction, no mint-back, no mirror.
-	raw, _ := json.Marshal(res)
-	if strings.Contains(string(raw), "[session_id") || strings.Contains(string(raw), "mcp_session") {
-		t.Errorf("AgentCat must say nothing about a parameter that is not ours: %s", raw)
-	}
+	// Silence: nothing is added to the result.
+	assertNoSessionDecoration(t, res)
 }
 
 // The same tool with NO session_id at all is still foreign — ownership is a
@@ -178,10 +154,10 @@ func TestCustomerOwnedSessionParamIsForeignWithoutAValue(t *testing.T) {
 	}
 }
 
-// TestCallBeforeAnyListStillValidates pins the "missing means ours" rule: a
-// call that lands before discovery must still be validated, not disowned.
-// Without it, every pre-listing call would silently publish foreign.
-func TestCallBeforeAnyListStillValidates(t *testing.T) {
+// TestCallBeforeAnyListCountsAsOurs pins the "missing means ours" rule: a
+// call that lands before discovery is still read as a conversation value, not
+// disowned. Without it, every pre-listing call would silently publish foreign.
+func TestCallBeforeAnyListCountsAsOurs(t *testing.T) {
 	server, _, mock := createFullTestServerWithTracking(t, nil)
 	cs := connectClient(t, server)
 
@@ -189,8 +165,11 @@ func TestCallBeforeAnyListStillValidates(t *testing.T) {
 	_, evt := callToolOn(t, cs, mock, "add_todo", map[string]any{
 		"title": "hi", "session_id": "nope", "context": "no discovery happened",
 	})
-	if got := sessionSourceTag(t, evt); got != "invalid" {
-		t.Errorf("session source tag = %q, want invalid (a tool we have not listed counts as ours)", got)
+	if got := sessionSourceTag(t, evt); got != "supplied" {
+		t.Errorf("session source tag = %q, want supplied (a tool we have not listed counts as ours)", got)
+	}
+	if got, want := evt.GetSessionId(), derivedSession(evt, "nope"); got != want {
+		t.Errorf("sessionId = %q, want the derived %q", got, want)
 	}
 }
 
@@ -219,14 +198,15 @@ func TestHookModeBeatsForeign(t *testing.T) {
 	}
 }
 
-// TestForeignAndInvalidNeverShareASession is the property the whole change
-// exists to protect: two sessionless calls must not end up correlated.
-func TestForeignAndInvalidNeverShareASession(t *testing.T) {
+// TestCallsWithoutSessionNeverShareASession pins that calls without a usable
+// session_id publish no session ID at all, so they are never correlated by an
+// empty or shared value.
+func TestCallsWithoutSessionNeverShareASession(t *testing.T) {
 	server, _, mock := createFullTestServerWithTracking(t, nil)
 	cs := connectClient(t, server)
 
-	_, a := callToolOn(t, cs, mock, "add_todo", map[string]any{"title": "a", "session_id": "nope", "context": "x"})
-	_, b := callToolOn(t, cs, mock, "add_todo", map[string]any{"title": "b", "session_id": "also-nope", "context": "y"})
+	_, a := callToolOn(t, cs, mock, "add_todo", map[string]any{"title": "a", "context": "x"})
+	_, b := callToolOn(t, cs, mock, "add_todo", map[string]any{"title": "b", "session_id": "start", "context": "y"})
 
 	for _, evt := range []*agentcat.Event{a, b} {
 		if evt.SessionId.Get() != nil {

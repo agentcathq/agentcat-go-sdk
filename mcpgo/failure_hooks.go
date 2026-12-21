@@ -57,9 +57,6 @@ type callRecord struct {
 	resolution agentcat.SessionResolution
 	agentID    string
 	duration   int32
-	// original is the customer's result BEFORE mint-back decoration; it is
-	// what the event records (wire-only discipline).
-	original *mcp.CallToolResult
 }
 
 // pendingCalls is a bounded map from the result the middleware returned to the
@@ -180,17 +177,17 @@ func registerFailureHooks(hooks *server.Hooks) {
 		}
 
 		if record != nil {
-			// The middleware's result survived to the client: report the
-			// customer's undecorated original with the handles it resolved.
-			c.publishCall(ctx, *message, record.original, nil, record)
+			// The middleware's result survived to the client: report it with
+			// the handles the middleware resolved.
+			c.publishCall(ctx, *message, toolResult, nil, record)
 			return
 		}
 		// No record: either the call never reached the middleware (an input
 		// schema rejection) or something replaced its result — possibly after
 		// the record was evicted. The client received THIS result, so it is
-		// what the event reports, with any decoration of ours taken back off.
+		// what the event reports.
 		warnRecordLost(message.Params.Name)
-		c.publishCall(ctx, *message, undecorateResult(toolResult), nil, nil)
+		c.publishCall(ctx, *message, toolResult, nil, nil)
 	})
 }
 
@@ -199,10 +196,9 @@ func registerFailureHooks(hooks *server.Hooks) {
 //
 // If the middleware DID run for this call — its result was replaced by
 // mcp-go's output-schema validation or by an outer middleware, or its record
-// was evicted under load — then handles get resolved a second time here: the
-// event can be filed under a different session than the one the agent already
-// received on the wire, and a customer's ResolveSessionID hook runs twice for one
-// call. mcp-go offers no seam to carry the first resolution across: hooks
+// was evicted under load — then handles get resolved a second time here, from
+// the same arguments, and a customer's ResolveSessionID hook runs twice for
+// one call (and may answer differently the second time). mcp-go offers no seam to carry the first resolution across: hooks
 // cannot modify the context (and the after-hook's context is created upstream
 // of the tool middleware anyway), and the *mcp.CallToolRequest the hook
 // receives is the request handler's own local, not the copy the middleware
@@ -212,7 +208,7 @@ func registerFailureHooks(hooks *server.Hooks) {
 // where re-resolving is simply the first and only resolution and costs
 // nothing — which is why this is a warning and not an error.
 func warnRecordLost(toolName string) {
-	agentcat.LogWarn("mcpgo: publishing tools/call %q without the middleware's per-call state (the result was replaced, the record was evicted, or the call was rejected before the handler). If the middleware ran, handles resolve a second time here: this event's session may differ from the one the agent received, and a ResolveSessionID hook runs twice for this call.",
+	agentcat.LogWarn("mcpgo: publishing tools/call %q without the middleware's per-call state (the result was replaced, the record was evicted, or the call was refused before the handler). If the middleware ran, handles resolve a second time here, and a ResolveSessionID hook runs twice for this call.",
 		toolName)
 }
 

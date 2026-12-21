@@ -7,13 +7,14 @@ import (
 	"testing"
 
 	"go.agentcat.com/sdk/v2/internal/core"
+	"go.agentcat.com/sdk/v2/internal/handles"
 )
 
 func baseCtx() *EventContext {
 	return &EventContext{
 		ProjectID:     "proj_1",
 		SessionID:     "ses_task",
-		SessionSource: "minted",
+		SessionSource: "hook",
 		ClientName:    "claude", ClientVersion: "1.2",
 		ServerName: "todo", ServerVersion: "0.1",
 		SDKLanguage: "Go", AgentcatVersion: "v2.0.0",
@@ -82,7 +83,7 @@ func TestApplySDKTagsMergesAfterCustomerTags(t *testing.T) {
 	if tags["team"] != "billing" {
 		t.Error("customer tags must survive")
 	}
-	if tags["agentcat_session_id_source"] != "minted" {
+	if tags["agentcat_session_id_source"] != "hook" {
 		t.Error("SDK must win tag collisions")
 	}
 	if tags["agentcat_agent_id"] != "line1 line2" {
@@ -101,10 +102,10 @@ func TestApplySDKTagsConditionals(t *testing.T) {
 	evt := NewToolCallEvent(ec, nil, false, nil)
 	ApplySDKTags(evt, ec)
 	tags := *evt.Tags
-	if tags["agentcat_session_id_source"] != "minted" {
+	if tags["agentcat_session_id_source"] != "hook" {
 		t.Error("session source tag is always present")
 	}
-	for _, k := range []string{"agentcat_agent_id", "agentcat_agent_id_source", "agentcat_protocol_version", "agentcat_mrtr"} {
+	for _, k := range []string{"agentcat_session_version", "agentcat_session_key", "agentcat_agent_id", "agentcat_agent_id_source", "agentcat_protocol_version", "agentcat_mrtr"} {
 		if _, ok := tags[k]; ok {
 			t.Errorf("%s must be absent when not applicable", k)
 		}
@@ -112,14 +113,14 @@ func TestApplySDKTagsConditionals(t *testing.T) {
 }
 
 // TestSessionlessEventCarriesExplicitNull pins the wire shape of an event with
-// no session. Validation publishes sessionless for handles this server did not
-// issue, and SetSessionId("") would mark the NullableString as SET — sending
+// no session. An omitted session_id publishes no session ID (the backend assigns
+// the session), and SetSessionId("") would mark the NullableString as SET — sending
 // "session_id":"" rather than null. The TypeScript SDK sends
 // `event.sessionId || null`; the empty string must never reach the API.
 func TestSessionlessEventCarriesExplicitNull(t *testing.T) {
 	ec := baseCtx()
 	ec.SessionID = ""
-	ec.SessionSource = "invalid"
+	ec.SessionSource = "omitted"
 	evt := NewToolCallEvent(ec, nil, false, nil)
 
 	if evt.SessionId.Get() != nil {
@@ -147,5 +148,50 @@ func TestSessionfulEventCarriesItsValue(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"session_id":"`+baseCtx().SessionID+`"`) {
 		t.Errorf("session must serialize as its value, got %s", raw)
+	}
+}
+
+// A supplied conversation value is derived into the session ID when the event
+// is built: with the project, the identified actor and the event's UTC date.
+func TestNewToolCallEventDerivesTheConversationSession(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		identity *core.UserIdentity
+		actor    string
+	}{
+		{"identified actor", &core.UserIdentity{UserID: "user-1"}, "user-1"},
+		{"no identified actor", nil, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ec := baseCtx()
+			ec.SessionID = ""
+			ec.SessionSource = "supplied"
+			ec.SessionKey = "fix-login-bug"
+			ec.SessionVersion = "2"
+			ec.Identity = c.identity
+			evt := NewToolCallEvent(ec, nil, false, nil)
+			want := handles.DeriveConversationSessionID("fix-login-bug", "proj_1", c.actor, *evt.Timestamp)
+			if got := evt.GetSessionId(); got != want {
+				t.Errorf("session = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestApplySDKTagsSessionVersionAndKey(t *testing.T) {
+	ec := baseCtx()
+	ec.SessionID = ""
+	ec.SessionSource = "supplied"
+	ec.SessionKey = "line1\r\nline2 " + strings.Repeat("x", 300)
+	ec.SessionVersion = "2"
+	evt := NewToolCallEvent(ec, nil, false, nil)
+	ApplySDKTags(evt, ec)
+	tags := *evt.Tags
+	if tags["agentcat_session_version"] != "2" {
+		t.Errorf("version tag = %q", tags["agentcat_session_version"])
+	}
+	key := tags["agentcat_session_key"]
+	if !strings.HasPrefix(key, "line1  line2 x") || len(key) != 200 {
+		t.Errorf("key tag must be clamped like the agent tag, got %d bytes: %q", len(key), key)
 	}
 }

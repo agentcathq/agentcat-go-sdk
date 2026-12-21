@@ -16,7 +16,6 @@ package officialsdk
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
@@ -42,8 +41,8 @@ func TestMRTRInputRequiredTagsAndSkipsDecoration(t *testing.T) {
 		return inputRequired, nil
 	})
 
-	// Call WITHOUT session_id: minted — but the intermediate round must not be
-	// decorated; the completing round carries the mint-back.
+	// Call WITHOUT session_id: the intermediate round passes through as the
+	// same object, unchanged.
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
 		Name:      "interactive_tool",
 		Arguments: json.RawMessage(`{}`),
@@ -59,11 +58,7 @@ func TestMRTRInputRequiredTagsAndSkipsDecoration(t *testing.T) {
 	if got != inputRequired {
 		t.Error("input-required results must pass through undecorated (same object)")
 	}
-	for _, c := range got.Content {
-		if tc, ok := c.(*mcp.TextContent); ok && strings.Contains(tc.Text, "[session_id") {
-			t.Error("no mint-back on MRTR intermediate results")
-		}
-	}
+	assertNoSessionDecoration(t, got)
 
 	evts := waitForEventType(mock, "mcp:tools/call", 1, 3*time.Second)
 	if len(evts) == 0 {
@@ -99,7 +94,7 @@ func TestMRTRContinuationTagged(t *testing.T) {
 	if (*evts[0].Tags)["agentcat_mrtr"] != "continuation" {
 		t.Errorf("mrtr tag = %v, want continuation", *evts[0].Tags)
 	}
-	if evts[0].GetSessionId() != sid("mrtr") {
-		t.Errorf("continuation keeps its supplied session, got %q", evts[0].GetSessionId())
+	if got, want := evts[0].GetSessionId(), derivedSession(evts[0], sid("mrtr")); got != want {
+		t.Errorf("continuation keeps its supplied session, got %q, want %q", got, want)
 	}
 }

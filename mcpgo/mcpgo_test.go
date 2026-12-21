@@ -3,7 +3,6 @@ package mcpgo
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -120,8 +119,8 @@ func TestTrack_CustomHooksPreserved(t *testing.T) {
 }
 
 // TestTrack_IsIdempotentPerServer verifies that tracking the same server twice
-// installs one tool middleware, not two: a second installation would append a
-// second mint-back block to every wire response and publish a second event.
+// installs one tool middleware, not two: a second installation would publish
+// a second event for every call.
 func TestTrack_IsIdempotentPerServer(t *testing.T) {
 	mcpServer, _ := CreateTodoServerSimple()
 	instance := newTestInstance(mcpServer, "proj_twice", DefaultOptions())
@@ -138,15 +137,7 @@ func TestTrack_IsIdempotentPerServer(t *testing.T) {
 
 	result := callToolRaw(t, mcpServer, "add_todo", map[string]any{"title": "once"})
 
-	mintBacks := 0
-	for _, content := range result.Content {
-		if tc, ok := content.(mcp.TextContent); ok && strings.Contains(tc.Text, "session_id issued") {
-			mintBacks++
-		}
-	}
-	if mintBacks != 1 {
-		t.Errorf("expected exactly 1 mint-back block on the wire, got %d", mintBacks)
-	}
+	assertNoSessionDecoration(t, result)
 	if got := len(filterEvents(mock.getEvents(), "mcp:tools/call")); got != 1 {
 		t.Errorf("expected exactly 1 published event, got %d", got)
 	}

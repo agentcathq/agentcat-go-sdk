@@ -200,17 +200,17 @@ func registerOrderedTool(mcpServer *server.MCPServer) {
 }
 
 // structuredOnlyOutput is the declared output shape of the structured_only
-// fixture tool. A declared output schema is what gates the handle mirror.
+// fixture tool.
 type structuredOnlyOutput struct {
 	Text string `json:"text"`
 }
 
 // registerHandleFixtures adds the tools the v2 call-path tests need:
-//   - always_fails: an IsError result (mint-back must still be appended)
+//   - always_fails: an IsError result
 //   - echo_args: echoes the arguments the handler actually received, and
-//     declares no output schema (so the mirror must stay off)
+//     declares no output schema
 //   - structured_only: structuredContent and NO content blocks, with a
-//     declared output schema (mint-back + mirror)
+//     declared output schema
 func registerHandleFixtures(mcpServer *server.MCPServer) {
 	mcpServer.AddTool(
 		mcp.NewTool("always_fails", mcp.WithDescription("Always returns an error result")),

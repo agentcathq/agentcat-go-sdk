@@ -2,7 +2,6 @@ package mcpgo
 
 import (
 	"encoding/json"
-	"reflect"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -47,25 +46,6 @@ func TestSetRawArgumentsWrites(t *testing.T) {
 	}
 }
 
-// TestClearRawStructuredContentZeroes proves the reflective clear lands. If it
-// silently no-oped, the preserved bytes would win at marshal time and the
-// handle mirror would never reach the client.
-func TestClearRawStructuredContentZeroes(t *testing.T) {
-	if rawStructuredField() == nil {
-		t.Skip("mcp-go < v0.56.0 does not preserve structured content bytes")
-	}
-	res := &mcp.CallToolResult{StructuredContent: map[string]any{"a": 1}}
-	setRawStructuredForTest(t, res, json.RawMessage(`{"stale":true}`))
-	if len(rawStructuredBytes(res)) == 0 {
-		t.Fatal("test setup failed: raw structured bytes were not seeded")
-	}
-
-	clearRawStructuredContent(res)
-	if got := rawStructuredBytes(res); len(got) != 0 {
-		t.Errorf("clearRawStructuredContent left %q behind", got)
-	}
-}
-
 // TestRawArgumentBytesReadsWireDecodedRequests pins the read half: on the
 // pinned version GetRawArguments must actually yield json.RawMessage for a
 // request decoded from the wire. If upstream changed its return type, every
@@ -89,13 +69,24 @@ func TestRawArgumentBytesReadsWireDecodedRequests(t *testing.T) {
 	}
 }
 
-// setRawStructuredForTest seeds RawStructuredContent reflectively so this file
-// compiles against versions that lack the field.
-func setRawStructuredForTest(t *testing.T, res *mcp.CallToolResult, raw json.RawMessage) {
-	t.Helper()
-	idx := rawStructuredField()
-	if idx == nil {
-		t.Skip("mcp-go < v0.56.0 does not preserve structured content bytes")
+// TestSetToolTitleWrites proves the reflective title setter lands where the
+// field exists, and is a silent no-op where it does not.
+func TestSetToolTitleWrites(t *testing.T) {
+	tool := mcp.NewTool("t")
+	setToolTitle(&tool, "Shown")
+	raw, err := json.Marshal(tool)
+	if err != nil {
+		t.Fatal(err)
 	}
-	reflect.ValueOf(res).Elem().FieldByIndex(idx).Set(reflect.ValueOf(raw))
+	var decoded map[string]any
+	_ = json.Unmarshal(raw, &decoded)
+	if toolTitleField() == nil {
+		if _, has := decoded["title"]; has {
+			t.Errorf("no Title field, yet a title was marshaled: %s", raw)
+		}
+		return
+	}
+	if decoded["title"] != "Shown" {
+		t.Errorf("setToolTitle did not land: %s", raw)
+	}
 }

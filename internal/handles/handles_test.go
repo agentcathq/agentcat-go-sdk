@@ -1,10 +1,12 @@
 package handles
 
 import (
+	"encoding/json"
 	"errors"
-	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -39,23 +41,13 @@ func TestDeriveSessionIDGoldenVectors(t *testing.T) {
 	}
 }
 
-func TestMintSessionID(t *testing.T) {
-	id := MintSessionID()
-	if !strings.HasPrefix(id, "ses_") || len(id) != len("ses_")+27 {
-		t.Errorf("MintSessionID() = %q; want ses_-prefixed 27-char KSUID", id)
-	}
-	if MintSessionID() == id {
-		t.Error("MintSessionID must be random")
-	}
-}
-
 func TestExtractHandle(t *testing.T) {
 	cases := []struct {
 		args map[string]any
 		want string
 		ok   bool
 	}{
-		{map[string]any{"session_id": sid("abc")}, sid("abc"), true},
+		{map[string]any{"session_id": "fix-login-bug"}, "fix-login-bug", true},
 		{map[string]any{"session_id": "  weird value  "}, "  weird value  ", true}, // verbatim, trim only gates emptiness
 		{map[string]any{"session_id": "   "}, "", false},
 		{map[string]any{"session_id": 42}, "", false},
@@ -70,83 +62,164 @@ func TestExtractHandle(t *testing.T) {
 	}
 }
 
-func TestIsValidSessionID(t *testing.T) {
-	// Both issuing paths satisfy the predicate by construction. If either ever
-	// stops doing so, every agent that echoes a handle back is silently
-	// disowned, so these three are the load-bearing cases.
-	for _, v := range []string{MintSessionID(), DeriveSessionID("customer-abc", "proj_1"), sid("parent")} {
-		if !IsValidSessionID(v) {
-			t.Errorf("IsValidSessionID(%q) = false; this SDK issued it", v)
-		}
-	}
-	for _, c := range []struct{ name, value string }{
-		{"empty", ""},
-		{"prefix only", "ses_"},
-		{"too short", "ses_abc"},
-		{"one char short", "ses_" + strings.Repeat("a", 26)},
-		{"one char long", "ses_" + strings.Repeat("a", 28)},
-		{"wrong prefix", "task_" + strings.Repeat("a", 27)},
-		{"no prefix", strings.Repeat("a", 27)},
-		{"uppercase prefix", "SES_" + strings.Repeat("a", 27)},
-		{"non-base62 body", "ses_" + strings.Repeat("-", 27)},
-		{"underscore in body", "ses_" + strings.Repeat("_", 27)},
-		{"inner whitespace", "ses_ " + strings.Repeat("a", 26)},
-		{"leading space", " ses_" + strings.Repeat("a", 27)},
-		{"trailing newline", "ses_" + strings.Repeat("a", 27) + "\n"},
-		{"customer value", "my-app-session-42"},
-		{"a secret", "sk_live_secret_token"},
+// Appendix B of the cross-SDK 2.3 brief, produced by the TypeScript SDK. Every
+// AgentCat SDK must reproduce these byte for byte.
+func TestDeriveConversationSessionIDVectors(t *testing.T) {
+	lastMs := time.Date(2026, 12, 21, 23, 59, 59, 999_000_000, time.UTC)
+	nextDay := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name, value, project, actor string
+		at                          time.Time
+		wantInput, want             string
+	}{
+		{"1", "fix-login-bug", "proj_abc", "user-1", lastMs,
+			`["conversation","fix-login-bug","proj_abc","user-1","2026-12-21"]`, "ses_2c4WrzCvn46X8P0oaqtxlQzqn5b"},
+		{"2 no actor", "fix-login-bug", "proj_abc", "", lastMs,
+			`["conversation","fix-login-bug","proj_abc","","2026-12-21"]`, "ses_2bukOKpFdv94B4gdzXGEsl6mWBL"},
+		{"3 no project, no actor", "fix-login-bug", "", "", lastMs,
+			`["conversation","fix-login-bug","","","2026-12-21"]`, "ses_2bTpVmIFpy1xoPHmjaKvUicFz9r"},
+		{"4 next UTC day", "fix-login-bug", "proj_abc", "user-1", nextDay,
+			`["conversation","fix-login-bug","proj_abc","user-1","2026-12-22"]`, "ses_2bgM3puT2VJNeg5e65Dca6l0l6z"},
+		{"5 timestamp value", "1766361600", "proj_abc", "user-1", lastMs,
+			`["conversation","1766361600","proj_abc","user-1","2026-12-21"]`, "ses_2ausTvp11ZY1BWxzrbUWSKDW5BC"},
+		{"6 escapes and non-ASCII", "café \"quoted\" \\ back\ttab", "proj_abc", "用户", lastMs,
+			`["conversation","café \"quoted\" \\ back\ttab","proj_abc","用户","2026-12-21"]`, "ses_2aWjT7FG4f96zyKq2CkavPGxaW5"},
+		{"7 emoji, slash and HTML characters", "emoji-😀-slug", "proj_abc", "a/b<c>&d", lastMs,
+			`["conversation","emoji-😀-slug","proj_abc","a/b<c>&d","2026-12-21"]`, "ses_2cHZgLgHCOteN2Ix0DiV5VX5Hb0"},
+		// Beyond Appendix B, also produced by the TypeScript SDK: JSON.stringify
+		// leaves U+2028/U+2029 and DEL raw (Go's encoding/json escapes the
+		// first two), and uses the short forms \b and \f.
+		{"line and paragraph separators", "line sep x", "proj_abc", "user-1", lastMs,
+			"[\"conversation\",\"line sep x\",\"proj_abc\",\"user-1\",\"2026-12-21\"]", "ses_2bb2SrNQMrQ4Q2jQyuzEHEXgJRp"},
+		{"control characters", "ctl\b\f\r\n\u0001\u001f\u007f", "proj_abc", "user-1", lastMs,
+			"[\"conversation\",\"ctl\\b\\f\\r\\n\\u0001\\u001f\u007f\",\"proj_abc\",\"user-1\",\"2026-12-21\"]", "ses_2cAqLlbwdMr7jsLAxi7gDJB5Hwp"},
 	} {
-		if IsValidSessionID(c.value) {
-			t.Errorf("IsValidSessionID(%q) = true for %s; this SDK never issued it", c.value, c.name)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			if got := conversationHashInput(c.value, c.project, c.actor, c.at); got != c.wantInput {
+				t.Errorf("hash input:\n got:  %s\n want: %s", got, c.wantInput)
+			}
+			if got := DeriveConversationSessionID(c.value, c.project, c.actor, c.at); got != c.want {
+				t.Errorf("DeriveConversationSessionID = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// The date is the UTC date of the event, whatever the time zone of the value.
+func TestDeriveConversationSessionIDUsesTheUTCDate(t *testing.T) {
+	utc := time.Date(2026, 12, 21, 23, 59, 59, 999_000_000, time.UTC)
+	tokyo := utc.In(time.FixedZone("JST", 9*60*60)) // already 2026-12-22 locally
+	if a, b := DeriveConversationSessionID("v", "p", "u", utc), DeriveConversationSessionID("v", "p", "u", tokyo); a != b {
+		t.Errorf("same instant in two zones derived %q and %q", a, b)
+	}
+}
+
+// Hook mode does not change in 2.3.
+func TestDeriveSessionIDHookVector(t *testing.T) {
+	if got := DeriveSessionID("customer-session-42", "proj_abc"); got != "ses_2c919YHjbR7vTermr7VDVlJRtAM" {
+		t.Errorf("DeriveSessionID = %q", got)
+	}
+}
+
+func TestExtractConversationValue(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		value any
+		want  string
+		ok    bool
+	}{
+		{"slug", "fix-login-bug", "fix-login-bug", true},
+		{"trimmed", "  fix-login-bug \n", "fix-login-bug", true},
+		{"short values count", "ab", "ab", true},
+		{"empty", "", "", false},
+		{"blank", " \t ", "", false},
+		{"start", "start", "", false},
+		{"START", "START", "", false},
+		{"padded Start", "  Start ", "", false},
+		{"start inside a longer value counts", "start-over", "start-over", true},
+		// Numbers count, in the decimal form JavaScript's String() gives them.
+		{"float64 timestamp", float64(1766361600), "1766361600", true},
+		{"int", 1766361600, "1766361600", true},
+		{"int64", int64(-42), "-42", true},
+		{"uint", uint(7), "7", true},
+		{"json.Number", json.Number("1766361600"), "1766361600", true},
+		{"json.Number with a fraction", json.Number("1.50"), "1.5", true},
+		{"fraction", 1.5, "1.5", true},
+		{"large", 1e21, "1e+21", true},
+		{"large integer", 123456789012345680000.0, "123456789012345680000", true},
+		{"small", 1e-7, "1e-7", true},
+		{"small but plain", -0.000001, "-0.000001", true},
+		{"rounding", func() float64 { a, b := 0.1, 0.2; return a + b }(), "0.30000000000000004", true}, // runtime sum: a constant sum is exact
+		{"negative zero", math.Copysign(0, -1), "0", true},
+		{"float32", float32(0.5), "0.5", true},
+		{"NaN", math.NaN(), "", false},
+		{"Inf", math.Inf(1), "", false},
+		{"json.Number overflow", json.Number("1e400"), "", false},
+		{"bool", true, "", false},
+		{"object", map[string]any{"a": 1}, "", false},
+		{"array", []any{"x"}, "", false},
+		{"nil", nil, "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := ExtractConversationValue(map[string]any{"session_id": c.value})
+			if got != c.want || ok != c.ok {
+				t.Errorf("ExtractConversationValue(%#v) = (%q, %v), want (%q, %v)", c.value, got, ok, c.want, c.ok)
+			}
+		})
+	}
+	if _, ok := ExtractConversationValue(nil); ok {
+		t.Error("nil arguments carry no value")
+	}
+	if _, ok := ExtractConversationValue(map[string]any{}); ok {
+		t.Error("absent session_id carries no value")
 	}
 }
 
 func TestResolveSessionHandleDecisionTable(t *testing.T) {
-	valid := sid("parent")
 	hookOK := func() (string, error) { return " x ", nil }
 
-	const minted = "<minted>"
 	for _, c := range []struct {
 		name       string
 		args       map[string]any
 		hook       func() (string, error)
 		ours       bool
 		wantID     string
+		wantKey    string
 		wantSource SessionSource
 	}{
-		{"absent, ours: mint", map[string]any{}, nil, true, minted, SessionSourceMinted},
-		// The start sentinel resolves exactly like absent: mint. Matched
-		// case-insensitively and after trimming — grace for clients that do
-		// not enforce the schema pattern (which documents lowercase).
-		{"start sentinel, ours: mint", map[string]any{"session_id": "start"}, nil, true, minted, SessionSourceMinted},
-		{"START case variant, ours: mint", map[string]any{"session_id": "START"}, nil, true, minted, SessionSourceMinted},
-		{"padded Start, ours: mint", map[string]any{"session_id": "  Start "}, nil, true, minted, SessionSourceMinted},
-		// The sentinel is only ours to interpret: on a customer-owned
-		// parameter the literal value belongs to the customer's tool.
-		{"start, not ours: sessionless", map[string]any{"session_id": "start"}, nil, false, "", SessionSourceForeign},
-		{"valid, ours: trust verbatim", map[string]any{"session_id": valid}, nil, true, valid, SessionSourceSupplied},
-		{"padded valid, ours: trust trimmed", map[string]any{"session_id": " " + valid + " "}, nil, true, valid, SessionSourceSupplied},
-		{"garbage, ours: sessionless", map[string]any{"session_id": "nope"}, nil, true, "", SessionSourceInvalid},
-		{"value, not ours: sessionless", map[string]any{"session_id": "customer-value"}, nil, false, "", SessionSourceForeign},
-		{"absent, not ours: sessionless", map[string]any{}, nil, false, "", SessionSourceForeign},
+		{"absent, ours: omitted", map[string]any{}, nil, true, "", "", SessionSourceOmitted},
+		{"empty, ours: omitted", map[string]any{"session_id": "  "}, nil, true, "", "", SessionSourceOmitted},
+		{"wrong type, ours: omitted", map[string]any{"session_id": true}, nil, true, "", "", SessionSourceOmitted},
+		// The start word of the earlier handshake counts as absent: a client
+		// with a cached schema can still send it.
+		{"start, ours: omitted", map[string]any{"session_id": "start"}, nil, true, "", "", SessionSourceOmitted},
+		{"padded START, ours: omitted", map[string]any{"session_id": " START "}, nil, true, "", "", SessionSourceOmitted},
+		// Any other value is a conversation value. The ID is derived later,
+		// once identify has settled, so the resolution carries only the key.
+		{"slug, ours: supplied", map[string]any{"session_id": "fix-login-bug"}, nil, true, "", "fix-login-bug", SessionSourceSupplied},
+		{"padded slug, ours: trimmed key", map[string]any{"session_id": " fix-login-bug "}, nil, true, "", "fix-login-bug", SessionSourceSupplied},
+		{"old ses_ value, ours: supplied", map[string]any{"session_id": "ses_2c4WrzCvn46X8P0oaqtxlQzqn5b"}, nil, true, "", "ses_2c4WrzCvn46X8P0oaqtxlQzqn5b", SessionSourceSupplied},
+		{"number, ours: supplied", map[string]any{"session_id": float64(1766361600)}, nil, true, "", "1766361600", SessionSourceSupplied},
+		// The argument is only ours to read when we injected the parameter.
+		{"start, not ours: foreign", map[string]any{"session_id": "start"}, nil, false, "", "", SessionSourceForeign},
+		{"value, not ours: foreign", map[string]any{"session_id": "customer-value"}, nil, false, "", "", SessionSourceForeign},
+		{"absent, not ours: foreign", map[string]any{}, nil, false, "", "", SessionSourceForeign},
 		// Hook mode is checked before ownership on purpose: a hook-mode server
 		// injects session_id into nothing, so ownership is false for EVERY
 		// tool. Reversing the order would turn every hook-mode call foreign.
-		{"hook beats foreign", map[string]any{"session_id": "customer-value"}, hookOK, false, "ses_2bw285VY9apdgUgTPXKFnT6P4G0", SessionSourceHook},
-		{"hook beats a garbage argument", map[string]any{"session_id": "nope"}, hookOK, true, "ses_2bw285VY9apdgUgTPXKFnT6P4G0", SessionSourceHook},
+		{"hook beats foreign", map[string]any{"session_id": "customer-value"}, hookOK, false, "ses_2bw285VY9apdgUgTPXKFnT6P4G0", "", SessionSourceHook},
+		{"hook ignores the argument", map[string]any{"session_id": "fix-login-bug"}, hookOK, true, "ses_2bw285VY9apdgUgTPXKFnT6P4G0", "", SessionSourceHook},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := ResolveSessionHandle(c.args, c.hook, "p", c.ours)
 			if got.Source != c.wantSource {
 				t.Errorf("source = %q, want %q", got.Source, c.wantSource)
 			}
-			if c.wantID == minted {
-				if !IsValidSessionID(got.SessionID) {
-					t.Errorf("minted %q is not a valid session ID", got.SessionID)
-				}
-			} else if got.SessionID != c.wantID {
+			if got.SessionID != c.wantID {
 				t.Errorf("session = %q, want %q", got.SessionID, c.wantID)
+			}
+			if got.Key != c.wantKey {
+				t.Errorf("key = %q, want %q", got.Key, c.wantKey)
 			}
 			if want := c.hook != nil; got.HookMode != want {
 				t.Errorf("HookMode = %v, want %v", got.HookMode, want)
@@ -155,21 +228,9 @@ func TestResolveSessionHandleDecisionTable(t *testing.T) {
 	}
 }
 
-// TestRejectedValueIsNeverStored pins the reason validation exists at all:
-// Event.SessionId is exempt from both redaction hooks, so anything adopted
-// there is unredactable. A rejected value must not survive anywhere in the
-// resolution.
-func TestRejectedValueIsNeverStored(t *testing.T) {
-	const secret = "sk_live_secret_token"
-	res := ResolveSessionHandle(map[string]any{"session_id": secret}, nil, "p", true)
-	if strings.Contains(fmt.Sprintf("%+v", res), secret) {
-		t.Errorf("rejected value survived into the resolution: %+v", res)
-	}
-}
-
 func TestResolveSessionHandleHookFallbacks(t *testing.T) {
-	// Hook nil/empty/error/panic → silent random mint, still in hook mode: no
-	// parameter exists for the agent to echo, so it must not be prompted.
+	// Hook empty/error/panic → no session ID and source omitted. The SDK never
+	// creates a random session ID: the AgentCat backend assigns the session.
 	for _, h := range []func() (string, error){
 		func() (string, error) { return "", nil },
 		func() (string, error) { return "  ", nil },
@@ -177,12 +238,41 @@ func TestResolveSessionHandleHookFallbacks(t *testing.T) {
 		func() (string, error) { panic("boom") },
 	} {
 		r := ResolveSessionHandle(nil, h, "p", true)
-		if !IsValidSessionID(r.SessionID) || r.Source != SessionSourceMinted {
+		if r.SessionID != "" || r.Source != SessionSourceOmitted || r.Key != "" {
 			t.Errorf("hook fallback: got %+v", r)
 		}
 		if !r.HookMode {
-			t.Error("a hook-mode fallback mint is still hook mode")
+			t.Error("a hook-mode fallback is still hook mode")
 		}
+	}
+}
+
+// agentcat_session_version marks the one-step session logic: supplied and
+// omitted calls in prompted mode only. The TypeScript SDK leaves it off a
+// hook-mode call whose hook returned nothing.
+func TestSessionVersion(t *testing.T) {
+	for _, c := range []struct {
+		res  SessionResolution
+		want string
+	}{
+		{SessionResolution{Source: SessionSourceSupplied, Key: "k"}, "2"},
+		{SessionResolution{Source: SessionSourceOmitted}, "2"},
+		{SessionResolution{Source: SessionSourceOmitted, HookMode: true}, ""},
+		{SessionResolution{Source: SessionSourceHook, SessionID: "ses_x", HookMode: true}, ""},
+		{SessionResolution{Source: SessionSourceForeign}, ""},
+	} {
+		if got := c.res.Version(); got != c.want {
+			t.Errorf("%+v.Version() = %q, want %q", c.res, got, c.want)
+		}
+	}
+}
+
+func TestClampSessionKey(t *testing.T) {
+	if got := ClampSessionKey("a\r\nb\nc"); got != "a  b c" {
+		t.Errorf("newline clamp: %q", got)
+	}
+	if got := ClampSessionKey(strings.Repeat("x", 250)); len(got) != 200 {
+		t.Errorf("length clamp: %d", len(got))
 	}
 }
 
@@ -193,49 +283,6 @@ func TestClampAgentID(t *testing.T) {
 	long := strings.Repeat("x", 250)
 	if got := ClampAgentID(long); len(got) != 200 {
 		t.Errorf("length clamp: %d", len(got))
-	}
-}
-
-func TestBuildMintBackText(t *testing.T) {
-	id := sid("A")
-	issued := "[session_id issued — see this tool's session_id parameter description]\n" +
-		"session_id: " + id + "\n" +
-		"This is the first-call issuance described in this tool's session_id parameter description."
-	corrected := "[session_id unrecognized — see this tool's session_id parameter description]\n" +
-		"The value sent was not issued by this server. Re-send the session_id issued earlier for this task; if none was issued yet, send start and one will be issued."
-
-	for _, c := range []struct {
-		name string
-		res  SessionResolution
-		want string
-	}{
-		{"minted announces the handle", SessionResolution{SessionID: id, Source: SessionSourceMinted}, issued},
-		{"invalid corrects without issuing", SessionResolution{Source: SessionSourceInvalid}, corrected},
-		{"supplied says nothing new", SessionResolution{SessionID: id, Source: SessionSourceSupplied}, ""},
-		{"foreign says nothing at all", SessionResolution{Source: SessionSourceForeign}, ""},
-		{"hook says nothing", SessionResolution{SessionID: id, Source: SessionSourceHook, HookMode: true}, ""},
-		// Hook mode silences even a mint: the fallback mint happens when the
-		// hook returns nothing, and no parameter exists for the agent to echo.
-		{"hook-mode mint stays silent", SessionResolution{SessionID: id, Source: SessionSourceMinted, HookMode: true}, ""},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			if got := BuildMintBackText(c.res); got != c.want {
-				t.Errorf("mint-back text:\n got:  %q\n want: %q", got, c.want)
-			}
-		})
-	}
-}
-
-// The correction must never hand out a replacement handle: if a value arrived
-// at all the agent already has a good one, and issuing a second would split a
-// conversation that was never split.
-func TestInvalidCorrectionIssuesNoReplacement(t *testing.T) {
-	got := BuildMintBackText(SessionResolution{Source: SessionSourceInvalid})
-	if validSessionID.FindString(got) != "" {
-		t.Errorf("the correction must name no session ID: %q", got)
-	}
-	if strings.Contains(got, "ses_") {
-		t.Errorf("the correction must not look like it issued a handle: %q", got)
 	}
 }
 
@@ -276,7 +323,7 @@ func TestClampAgentIDKeepsExactlyFittingValues(t *testing.T) {
 func TestClampAgentIDKeepsAReplacementCharacterAtTheCut(t *testing.T) {
 	// 197 ASCII + U+FFFD (3 bytes) = exactly 200, then more to force the cut.
 	input := strings.Repeat("a", 197) + "�" + strings.Repeat("b", 50)
-	if len(input) <= maxAgentIDBytes {
+	if len(input) <= maxTagBytes {
 		t.Fatalf("fixture must exceed the budget to reach the trim loop, got %d bytes", len(input))
 	}
 

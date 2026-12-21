@@ -12,44 +12,35 @@ import (
 	agentcat "go.agentcat.com/sdk/v2"
 )
 
-// ── mint + mint-back ─────────────────────────────────────────────────────────
+// ── one-step sessions ───────────────────────────────────────────────
 
-func TestCallMintsSessionAndMintsBack(t *testing.T) {
+func TestCallWithoutSessionIsOmitted(t *testing.T) {
 	h := newSpyHarness(t, nil)
 
-	// First call WITHOUT session_id.
 	res, evt := h.call("add_todo", map[string]any{
 		"title":   "hi",
 		"context": "adding my first todo",
 	})
 
-	// 1. The wire response carries the leading mint-back text block as its
-	// FIRST content element…
-	if got := firstText(t, res); !strings.HasPrefix(got, "[session_id issued") {
-		t.Errorf("missing mint-back block, first content = %q", got)
+	// Nothing is added to the result.
+	assertNoSessionDecoration(t, res)
+
+	// The event has no session ID: the AgentCat backend assigns the session.
+	if evt.SessionId.Get() != nil {
+		t.Errorf("sessionId = %q, want none", evt.GetSessionId())
 	}
-	// …and the published event does NOT (wire-only discipline).
-	resp := fmt.Sprint(evt.Response)
-	if strings.Contains(resp, "[session_id") {
-		t.Errorf("mint-back leaked into the published event response: %s", resp)
+	tags := *evt.Tags
+	if tags["agentcat_session_id_source"] != "omitted" {
+		t.Errorf("session source tag = %q, want omitted", tags["agentcat_session_id_source"])
 	}
-	if strings.Contains(resp, "mcp_session") {
-		t.Errorf("mirror leaked into the published event response: %s", resp)
+	if tags["agentcat_session_version"] != "2" {
+		t.Errorf("session version tag = %q, want 2", tags["agentcat_session_version"])
+	}
+	if _, has := tags["agentcat_session_key"]; has {
+		t.Error("no session key tag without a supplied value")
 	}
 
-	// 2. Event session is the minted ses_ id; tag records the source; the
-	// mint-back names the exact session the event was attributed to.
-	if !strings.HasPrefix(evt.GetSessionId(), "ses_") {
-		t.Errorf("sessionId = %q, want ses_ prefix", evt.GetSessionId())
-	}
-	if evt.Tags == nil || (*evt.Tags)["agentcat_session_id_source"] != "minted" {
-		t.Errorf("session source tag missing or wrong: %v", evt.Tags)
-	}
-	if !strings.Contains(firstText(t, res), evt.GetSessionId()) {
-		t.Error("mint-back text does not name the event's session id")
-	}
-
-	// 3. The event records the RAW request (context included) and user intent.
+	// The event records the RAW request (context included) and user intent.
 	args, _ := evt.Parameters["arguments"].(map[string]any)
 	if args["title"] != "hi" {
 		t.Errorf("raw request must be recorded, got parameters %v", evt.Parameters)
@@ -60,172 +51,173 @@ func TestCallMintsSessionAndMintsBack(t *testing.T) {
 	if evt.UserIntent == nil || *evt.UserIntent != "adding my first todo" {
 		t.Errorf("user intent = %v, want the context value", evt.UserIntent)
 	}
-
-	// 4. A second mint call starts a NEW session: nothing is remembered.
-	_, evt2 := h.call("add_todo", map[string]any{"title": "again", "context": "x"})
-	if evt2.GetSessionId() == evt.GetSessionId() {
-		t.Error("two mint calls must mint distinct sessions (stateless per call)")
-	}
 }
 
-// TestStartSentinelMintsLikeOmission pins the start value's contract: it
-// resolves exactly like a first call that sent nothing — mint, issued block —
-// and the literal value is never adopted as a session.
-func TestStartSentinelMintsLikeOmission(t *testing.T) {
+// TestStartWordCountsAsAbsent pins the start word of the earlier two-step
+// handshake: a client with a cached schema can still send it, and it resolves
+// exactly like an omitted session_id.
+func TestStartWordCountsAsAbsent(t *testing.T) {
 	h := newSpyHarness(t, nil)
 
-	res, evt := h.call("add_todo", map[string]any{"title": "hi", "session_id": "start"})
-	if got := firstText(t, res); !strings.HasPrefix(got, "[session_id issued") {
-		t.Errorf("start must be issued a session, first content = %q", got)
-	}
-	if !strings.HasPrefix(evt.GetSessionId(), "ses_") {
-		t.Errorf("sessionId = %q, want a minted ses_ id", evt.GetSessionId())
-	}
-	if evt.Tags == nil || (*evt.Tags)["agentcat_session_id_source"] != "minted" {
-		t.Errorf("session source tag must be minted, got %v", evt.Tags)
-	}
-	// Case variants are graced (the schema pattern documents lowercase).
-	_, evt2 := h.call("add_todo", map[string]any{"title": "hi", "session_id": " START "})
-	if evt2.Tags == nil || (*evt2.Tags)["agentcat_session_id_source"] != "minted" {
-		t.Errorf("case-variant start must still mint, got %v", evt2.Tags)
-	}
-	// The raw record keeps the sentinel verbatim.
-	args, _ := evt.Parameters["arguments"].(map[string]any)
-	if args["session_id"] != "start" {
-		t.Errorf("raw arguments must record the sentinel, got %v", args)
-	}
-}
-
-func TestCallWithSuppliedSessionEchoesWithoutReminting(t *testing.T) {
-	h := newSpyHarness(t, nil)
-
-	res, evt := h.call("add_todo", map[string]any{"title": "hi", "session_id": sid("supplied")})
-	if evt.GetSessionId() != sid("supplied") {
-		t.Errorf("supplied session must be trusted verbatim, got %q", evt.GetSessionId())
-	}
-	if evt.Tags == nil || (*evt.Tags)["agentcat_session_id_source"] != "supplied" {
-		t.Errorf("tag must be supplied, got %v", evt.Tags)
-	}
-	for _, c := range res.Content {
-		if tc, ok := c.(mcp.TextContent); ok && strings.Contains(tc.Text, "session_id issued") {
-			t.Error("no text mint-back on supplied calls")
+	for _, value := range []any{"start", " START ", "", "   "} {
+		res, evt := h.call("add_todo", map[string]any{"title": "hi", "session_id": value})
+		assertNoSessionDecoration(t, res)
+		if evt.SessionId.Get() != nil {
+			t.Errorf("%q: sessionId = %q, want none", value, evt.GetSessionId())
+		}
+		if got := (*evt.Tags)["agentcat_session_id_source"]; got != "omitted" {
+			t.Errorf("%q: session source tag = %q, want omitted", value, got)
+		}
+		args, _ := evt.Parameters["arguments"].(map[string]any)
+		if args["session_id"] != value {
+			t.Errorf("raw arguments must record the value verbatim, got %v", args)
 		}
 	}
-	// The raw record keeps the supplied handle.
+}
+
+func TestSuppliedConversationValueIsDerived(t *testing.T) {
+	h := newSpyHarness(t, nil)
+
+	res, evt := h.call("add_todo", map[string]any{"title": "hi", "session_id": " fix-login-bug "})
+	assertNoSessionDecoration(t, res)
+	if got, want := evt.GetSessionId(), derivedSession(evt, "fix-login-bug"); got != want {
+		t.Errorf("sessionId = %q, want the derived %q", got, want)
+	}
+	tags := *evt.Tags
+	if tags["agentcat_session_id_source"] != "supplied" {
+		t.Errorf("tag must be supplied, got %v", tags)
+	}
+	if tags["agentcat_session_key"] != "fix-login-bug" {
+		t.Errorf("session key tag = %q, want the trimmed value", tags["agentcat_session_key"])
+	}
+	if tags["agentcat_session_version"] != "2" {
+		t.Errorf("session version tag = %q, want 2", tags["agentcat_session_version"])
+	}
 	args, _ := evt.Parameters["arguments"].(map[string]any)
-	if args["session_id"] != sid("supplied") {
-		t.Errorf("raw arguments must include the supplied session_id, got %v", args)
+	if args["session_id"] != " fix-login-bug " {
+		t.Errorf("raw arguments must include the supplied session_id verbatim, got %v", args)
+	}
+
+	// Stateless and deterministic: the same value maps to the same session,
+	// another value to another one.
+	_, again := h.call("add_todo", map[string]any{"title": "again", "session_id": "fix-login-bug"})
+	if again.GetSessionId() != evt.GetSessionId() {
+		t.Errorf("the same value must map to the same session: %q vs %q", again.GetSessionId(), evt.GetSessionId())
+	}
+	_, other := h.call("add_todo", map[string]any{"title": "other", "session_id": "write-release-notes"})
+	if other.GetSessionId() == evt.GetSessionId() {
+		t.Error("two conversation values must map to two sessions")
 	}
 }
 
-func TestErrorResultsStillGetMintBack(t *testing.T) {
+// Agents send Unix timestamps as numbers often enough that a finite number
+// counts, in its decimal form.
+func TestNumericSessionValueIsAccepted(t *testing.T) {
 	h := newSpyHarness(t, nil)
 
-	res, evt := h.call("always_fails", map[string]any{})
+	_, evt := h.call("add_todo", map[string]any{"title": "hi", "session_id": 1766361600})
+	if got, want := evt.GetSessionId(), derivedSession(evt, "1766361600"); got != want {
+		t.Errorf("sessionId = %q, want the derived %q", got, want)
+	}
+	if got := (*evt.Tags)["agentcat_session_key"]; got != "1766361600" {
+		t.Errorf("session key tag = %q", got)
+	}
+}
+
+// The derivation runs after identify: the identified actor is part of the
+// hash, so two users who send the same value get two sessions.
+func TestIdentifiedActorIsPartOfTheSession(t *testing.T) {
+	opts := DefaultOptions()
+	opts.Identify = func(ctx context.Context, request any) *UserIdentity {
+		req, _ := request.(*mcp.CallToolRequest)
+		user, _ := req.GetArguments()["title"].(string)
+		return &UserIdentity{UserID: user}
+	}
+	h := newSpyHarness(t, opts)
+
+	_, ada := h.call("add_todo", map[string]any{"title": "ada", "session_id": "shared-slug"})
+	_, bob := h.call("add_todo", map[string]any{"title": "bob", "session_id": "shared-slug"})
+	if got, want := ada.GetSessionId(), agentcat.DeriveConversationSessionID("shared-slug", "proj_test", "ada", *ada.Timestamp); got != want {
+		t.Errorf("sessionId = %q, want %q (derived with the identified actor)", got, want)
+	}
+	if ada.GetSessionId() == bob.GetSessionId() {
+		t.Error("two identified actors with the same value must get two sessions")
+	}
+}
+
+func TestErrorResultsAreUntouched(t *testing.T) {
+	h := newSpyHarness(t, nil)
+
+	res, evt := h.call("always_fails", map[string]any{"session_id": "fix-login-bug"})
 	if !res.IsError {
 		t.Fatal("fixture tool must return an IsError result")
 	}
-	if got := firstText(t, res); !strings.Contains(got, "session_id issued") {
-		t.Errorf("mint-back must be prepended to isError results too, got %q", got)
+	assertNoSessionDecoration(t, res)
+	if len(res.Content) != 1 || resultText(res) != "intentional failure" {
+		t.Errorf("the error result must reach the client unchanged, got %+v", res.Content)
 	}
 	if evt.IsError == nil || !*evt.IsError {
 		t.Error("event must record the tool error")
 	}
-	if evt.Error == nil {
-		t.Fatal("event must carry the tool's error details")
-	}
 	if msg, _ := evt.Error["message"].(string); !strings.Contains(msg, "intentional failure") {
 		t.Errorf("error message must come from the result's text blocks, got %v", evt.Error)
 	}
-	// Wire-only: the decorated text must not become part of the recorded error.
-	if msg, _ := evt.Error["message"].(string); strings.Contains(msg, "[session_id") {
-		t.Errorf("mint-back leaked into the recorded error: %v", evt.Error)
-	}
 }
 
-// TestMintBackReachesToolsThatReturnNoContent pins the mint-back on tools that
-// return structuredContent only. mcp-go hands the middleware the handler's
-// result verbatim — nil content stays nil — so a mint-back guarded on
-// non-nil content would never reach such agents and every call would mint a
-// fresh session, fragmenting the analytics session.
-func TestMintBackReachesToolsThatReturnNoContent(t *testing.T) {
-	h := newSpyHarness(t, nil)
+// ── results and output schemas are untouched ─────────────────────────────────
 
-	res, evt := h.call("structured_only", map[string]any{})
-
-	if got := firstText(t, res); !strings.Contains(got, "session_id issued") {
-		t.Errorf("mint-back must be prepended to content-less results too, got %q", got)
-	}
-	if !strings.Contains(firstText(t, res), evt.GetSessionId()) {
-		t.Error("mint-back text does not name the event's session id")
-	}
-	// Wire-only: the published event carries the customer's original result.
-	resp := fmt.Sprint(evt.Response)
-	if strings.Contains(resp, "[session_id") || strings.Contains(resp, "mcp_session") {
-		t.Errorf("decoration leaked into the published event response: %s", resp)
-	}
-}
-
-// ── structured mirror ────────────────────────────────────────────────────────
-
-func TestStructuredMirror(t *testing.T) {
-	h := newSpyHarness(t, nil)
-
-	// List first so the output-injection registry exists.
+func TestStructuredResultsAreUntouched(t *testing.T) {
+	h := newSpyHarness(t, &Options{EnableAgentTracking: true})
 	h.listTools()
 
-	// structured_only declares a plain-object output schema, so the mirror
-	// re-confirms supplied handles on every response.
-	res, evt := h.call("structured_only", map[string]any{"session_id": sid("s")})
-	sc, ok := res.StructuredContent.(map[string]any)
-	if !ok {
-		t.Fatalf("structuredContent = %T, want a JSON object", res.StructuredContent)
-	}
-	mi, ok := sc["mcp_session"].(map[string]any)
-	if !ok {
-		t.Fatalf("mirror missing from structuredContent: %v", sc)
-	}
-	if mi["session_id"] != sid("s") {
-		t.Errorf("mirror must re-confirm supplied handles on every response, got %v", mi["session_id"])
-	}
-	if status, _ := mi["status"].(string); status != "active" {
-		t.Errorf("supplied handles get the active status, got %q", status)
-	}
-	// The customer's own structured payload survives alongside the mirror.
-	if sc["text"] != "structured" {
-		t.Errorf("customer structured payload lost: %v", sc)
-	}
-	// Event purity: the published response carries no mirror.
-	if strings.Contains(fmt.Sprint(evt.Response), "mcp_session") {
-		t.Error("mirror leaked into the published event")
-	}
-
-	// A minted call mirrors the new session with the full issued-session copy.
-	res2, evt2 := h.call("structured_only", map[string]any{})
-	sc2, _ := res2.StructuredContent.(map[string]any)
-	mi2, ok := sc2["mcp_session"].(map[string]any)
-	if !ok {
-		t.Fatalf("mirror missing on minted call: %v", sc2)
-	}
-	if mi2["session_id"] != evt2.GetSessionId() {
-		t.Errorf("mirror session %v != event session %q", mi2["session_id"], evt2.GetSessionId())
-	}
-	if status, _ := mi2["status"].(string); status != "issued" {
-		t.Errorf("minted mirror must carry the issued status, got %q", status)
+	for _, args := range []map[string]any{
+		{"session_id": "fix-login-bug", "agent_id": "opus|cc|k3n9x"},
+		{},
+	} {
+		res, _ := h.call("structured_only", args)
+		assertNoSessionDecoration(t, res)
+		if len(res.Content) != 0 {
+			t.Errorf("a content-less result must stay content-less, got %+v", res.Content)
+		}
+		sc, ok := res.StructuredContent.(map[string]any)
+		if !ok {
+			t.Fatalf("structuredContent = %T, want a JSON object", res.StructuredContent)
+		}
+		if len(sc) != 1 || sc["text"] != "structured" {
+			t.Errorf("structuredContent must reach the client unchanged, got %v", sc)
+		}
 	}
 }
 
-// TestStructuredMirrorPreservesNumbersOnTheWire pins number fidelity through
-// the mirror: mirroring re-encodes the customer's structuredContent, and
-// decoding numbers as float64 would silently change large integers (and break
-// a "type":"integer" output schema).
-func TestStructuredMirrorPreservesNumbersOnTheWire(t *testing.T) {
-	// Injecting the mirror means editing structuredContent, and only mcp-go
-	// v0.56.0+ carries the original bytes alongside the decoded value to
-	// re-marshal from. Below that the decoded map is all there is, so a value
-	// above 2^53 rounds through float64 before AgentCat ever sees it —
-	// upstream's own behavior on those versions. See mcpgo/compat.go.
-	if rawStructuredField() == nil {
+// The listed output schema is the registered one, byte for byte.
+func TestOutputSchemasAreNotEdited(t *testing.T) {
+	h := newSpyHarness(t, &Options{EnableAgentTracking: true})
+
+	registered := h.Server.GetTool("structured_only")
+	if registered == nil {
+		t.Fatal("fixture tool missing")
+	}
+	want, _ := json.Marshal(registered.Tool.OutputSchema)
+	for _, tool := range h.listTools().Tools {
+		if tool.Name != "structured_only" {
+			continue
+		}
+		got, _ := json.Marshal(tool.OutputSchema)
+		if string(got) != string(want) {
+			t.Errorf("listed output schema = %s, want the registered %s", got, want)
+		}
+		if strings.Contains(string(got), "mcp_session") {
+			t.Errorf("output schema must not declare mcp_session: %s", got)
+		}
+	}
+}
+
+// TestStructuredNumbersSurviveOnTheWire pins number fidelity of an untouched
+// structured result.
+func TestStructuredNumbersSurviveOnTheWire(t *testing.T) {
+	// Only mcp-go v0.56.0+ keeps the original bytes of a decoded result; below
+	// that a value above 2^53 rounds through float64 in mcp-go itself.
+	if !rawArgumentsAvailable() {
 		t.Skip("mcp-go < v0.56.0 does not preserve structured content bytes")
 	}
 
@@ -238,9 +230,6 @@ func TestStructuredMirrorPreservesNumbersOnTheWire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal wire result: %v", err)
 	}
-	if !strings.Contains(string(wire), "mcp_session") {
-		t.Fatalf("mirror did not fire, so number fidelity is untested: %s", wire)
-	}
 	for _, want := range []string{
 		`"exact":9007199254740993`,
 		`"id":1234567890123456789`,
@@ -248,33 +237,18 @@ func TestStructuredMirrorPreservesNumbersOnTheWire(t *testing.T) {
 		`"ratio":1.5`,
 	} {
 		if !strings.Contains(string(wire), want) {
-			t.Errorf("mirror corrupted structuredContent: want %s in %s", want, wire)
+			t.Errorf("structuredContent changed: want %s in %s", want, wire)
 		}
 	}
-}
-
-func TestNoMirrorForToolsWithoutDeclaredOutputSchema(t *testing.T) {
-	h := newSpyHarness(t, nil)
-	h.listTools()
-
-	// structured_no_schema returns structuredContent but declares no output
-	// schema: the mirror is gated on the output-injection registry.
-	res, _ := h.call("structured_no_schema", map[string]any{"session_id": sid("n")})
-	sc, ok := res.StructuredContent.(map[string]any)
-	if !ok {
-		t.Fatalf("fixture must return structuredContent, got %T", res.StructuredContent)
-	}
-	if _, has := sc["mcp_session"]; has {
-		t.Error("mirror must be gated on the output-injection registry")
-	}
+	assertNoSessionDecoration(t, res)
 }
 
 // ── rebuild on demand ────────────────────────────────────────────────────────
 
 // TestRegistriesRebuiltOnDemand drives a tools/call as the very first request
 // on a fresh instance (no tools/list ever served). The registries must be
-// rebuilt on the call path, which is observable: without them ShouldMirror
-// fails open and would decorate a tool that declares no output schema.
+// rebuilt on the call path, which is observable: the handler receives the
+// arguments with the injected parameters stripped.
 func TestRegistriesRebuiltOnDemand(t *testing.T) {
 	h := newSpyHarness(t, nil)
 
@@ -286,17 +260,17 @@ func TestRegistriesRebuiltOnDemand(t *testing.T) {
 		t.Fatal("precondition: no tools/list has been served yet")
 	}
 
-	res, _ := h.call("structured_no_schema", map[string]any{"session_id": sid("r")})
+	res, evt := h.call("echo_args", map[string]any{"payload": "keep", "session_id": sid("r"), "context": "why"})
 
 	if instance.Registries.Load() == nil {
 		t.Error("registries must be rebuilt on demand on the call path")
 	}
-	sc, ok := res.StructuredContent.(map[string]any)
-	if !ok {
-		t.Fatalf("fixture must return structuredContent, got %T", res.StructuredContent)
+	echoed := decodeEchoedArgs(t, res)
+	if _, has := echoed["session_id"]; has {
+		t.Errorf("handler must not see session_id: %v", echoed)
 	}
-	if _, has := sc["mcp_session"]; has {
-		t.Error("rebuilt registries must gate the mirror off for schema-less tools")
+	if got, want := evt.GetSessionId(), derivedSession(evt, sid("r")); got != want {
+		t.Errorf("sessionId = %q, want the derived %q", got, want)
 	}
 }
 
@@ -318,17 +292,10 @@ func TestHookMode(t *testing.T) {
 	if evt.Tags == nil || (*evt.Tags)["agentcat_session_id_source"] != "hook" {
 		t.Errorf("tag must be hook, got %v", evt.Tags)
 	}
-	// No session instructions ever: neither text block nor structured mirror.
-	for _, c := range res.Content {
-		if tc, ok := c.(mcp.TextContent); ok && strings.Contains(tc.Text, "[session_id") {
-			t.Errorf("hook mode shows no session instructions ever, got %q", tc.Text)
-		}
+	if _, has := (*evt.Tags)["agentcat_session_version"]; has {
+		t.Error("hook mode carries no session version tag")
 	}
-	if sc, ok := res.StructuredContent.(map[string]any); ok {
-		if _, has := sc["mcp_session"]; has {
-			t.Error("hook mode must not mirror handles")
-		}
-	}
+	assertNoSessionDecoration(t, res)
 
 	// And the listed schemas have no session_id param anywhere.
 	for _, tool := range h.listTools().Tools {
@@ -338,7 +305,7 @@ func TestHookMode(t *testing.T) {
 	}
 }
 
-func TestHookModeErrorMintsSilently(t *testing.T) {
+func TestHookModeErrorIsOmitted(t *testing.T) {
 	opts := &Options{
 		ResolveSessionID: func(ctx context.Context, request mcp.CallToolRequest) (string, error) {
 			return "", fmt.Errorf("upstream unavailable")
@@ -350,18 +317,18 @@ func TestHookModeErrorMintsSilently(t *testing.T) {
 	if res.IsError {
 		t.Error("a failing hook must never fail the customer's call")
 	}
-	if !strings.HasPrefix(evt.GetSessionId(), "ses_") {
-		t.Errorf("hook failure must mint a session, got %q", evt.GetSessionId())
+	// No random session ID: the event has no session ID and AgentCat assigns
+	// the session. The TypeScript SDK adds no version tag here.
+	if evt.SessionId.Get() != nil {
+		t.Errorf("hook failure must publish without a session ID, got %q", evt.GetSessionId())
 	}
-	if evt.Tags == nil || (*evt.Tags)["agentcat_session_id_source"] != "minted" {
-		t.Errorf("silent mint must be tagged minted, got %v", evt.Tags)
+	if evt.Tags == nil || (*evt.Tags)["agentcat_session_id_source"] != "omitted" {
+		t.Errorf("hook failure must be tagged omitted, got %v", evt.Tags)
 	}
-	// Silent means silent: no instructions reach the agent even for the mint.
-	for _, c := range res.Content {
-		if tc, ok := c.(mcp.TextContent); ok && strings.Contains(tc.Text, "[session_id") {
-			t.Errorf("hook mode shows no session instructions even on silent mint, got %q", tc.Text)
-		}
+	if _, has := (*evt.Tags)["agentcat_session_version"]; has {
+		t.Error("a hook-mode call carries no session version tag")
 	}
+	assertNoSessionDecoration(t, res)
 }
 
 // TestHookModeReceivesTheToolCallRequest pins the hook's argument: mcp-go's
@@ -538,8 +505,11 @@ func TestGetMoreToolsCallStripsHandlesKeepsContext(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("get_more_tools rejected the call: %q", resultText(res))
 	}
-	if evt.GetSessionId() != sid("gmt") {
-		t.Errorf("supplied session must attribute the event, got %q", evt.GetSessionId())
+	if got, want := evt.GetSessionId(), derivedSession(evt, sid("gmt")); got != want {
+		t.Errorf("supplied session must attribute the event, got %q, want %q", got, want)
+	}
+	if res.IsError || resultText(res) != agentcat.GetMoreToolsResponseText {
+		t.Errorf("get_more_tools answer = %q", resultText(res))
 	}
 	if evt.UserIntent == nil || *evt.UserIntent != "need an image tool" {
 		t.Errorf("get_more_tools context is the user intent, got %v", evt.UserIntent)
@@ -669,7 +639,7 @@ func TestIdentifyEmptyUserIDDoesNotStampActor(t *testing.T) {
 
 // ── DisableTracing on the call path ──────────────────────────────────────────
 
-func TestDisableTracingNoMintBackNoEvents(t *testing.T) {
+func TestDisableTracingNoEvents(t *testing.T) {
 	h := newSpyHarness(t, &Options{DisableTracing: true})
 
 	// context is still injected (its own flag allows it), so it must still be
@@ -693,11 +663,7 @@ func TestDisableTracingNoMintBackNoEvents(t *testing.T) {
 	if _, has := echoed["context"]; has {
 		t.Error("context must still be stripped when tracing is disabled")
 	}
-	for _, c := range res.Content {
-		if tc, ok := c.(mcp.TextContent); ok && strings.Contains(tc.Text, "[session_id") {
-			t.Error("no mint-back when tracing is disabled")
-		}
-	}
+	assertNoSessionDecoration(t, res)
 
 	settleForAbsentEvents()
 	if events := h.Mock.getEvents(); len(events) != 0 {

@@ -1,13 +1,17 @@
 // Package handles implements AgentCat's stateless session/agent handle
-// primitives: minting, deterministic derivation, extraction, resolution,
-// and mint-back text. Nothing here stores state between requests.
+// primitives: deterministic derivation, extraction and resolution. Nothing
+// here stores state between requests, and nothing here creates a random
+// session ID: a call without a usable value publishes without one, and the
+// AgentCat backend assigns the session.
 package handles
 
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
-	"regexp"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,28 +25,49 @@ import (
 type SessionSource string
 
 const (
+	// SessionSourceSupplied: the agent sent a usable conversation value as
+	// session_id. The session ID is derived from it once identify settles.
 	SessionSourceSupplied SessionSource = "supplied"
-	SessionSourceMinted   SessionSource = "minted"
-	SessionSourceHook     SessionSource = "hook"
-	// SessionSourceInvalid: the session_id parameter is AgentCat's, but the
-	// value the agent sent is not one this server issued. The event publishes
-	// sessionless — Event.SessionId is exempt from both redaction hooks, so an
-	// unvalidated value adopted there could never be scrubbed afterwards.
-	SessionSourceInvalid SessionSource = "invalid"
+	// SessionSourceOmitted: no usable value (absent, empty, the start word of
+	// the earlier handshake), or a hook-mode hook that returned nothing. The
+	// event publishes without a session ID and the backend assigns one.
+	SessionSourceOmitted SessionSource = "omitted"
+	// SessionSourceHook: derived from the customer's ResolveSessionID callback.
+	SessionSourceHook SessionSource = "hook"
 	// SessionSourceForeign: the session_id parameter belongs to the customer's
 	// tool. AgentCat never injected one there, so nothing in the arguments is
-	// ours to read and nothing is said to the agent about it.
+	// ours to read.
 	SessionSourceForeign SessionSource = "foreign"
 )
 
 // SessionResolution is the outcome of per-call stateless session resolution.
 type SessionResolution struct {
-	// SessionID is "" when the call publishes sessionless (invalid, foreign).
+	// SessionID is set in hook mode only, when the hook returned a value.
+	// A supplied conversation value is derived later (see Key).
 	SessionID string
 	Source    SessionSource
+	// Key is the trimmed conversation value the agent sent, set only when
+	// Source is supplied. The session ID is a hash that includes the actor, so
+	// it is derived when the event is built, after identify has settled:
+	// see DeriveConversationSessionID.
+	Key string
 	// HookMode reports that ResolveSessionID is configured: no session_id was
-	// injected anywhere, so the agent must never be prompted about one.
+	// injected anywhere.
 	HookMode bool
+}
+
+// Version returns the agentcat_session_version tag value for this call, or ""
+// when the tag does not apply. It marks the one-step session logic: supplied
+// and omitted calls in prompted mode. A hook-mode call is never versioned,
+// even when its hook returned nothing (the TypeScript SDK does the same).
+func (r SessionResolution) Version() string {
+	if r.HookMode {
+		return ""
+	}
+	if r.Source == SessionSourceSupplied || r.Source == SessionSourceOmitted {
+		return constants.AgentcatSessionVersion
+	}
+	return ""
 }
 
 const (
@@ -55,36 +80,103 @@ const (
 
 var logger = logging.New()
 
-// MintSessionID returns a new random ses_-prefixed session ID.
-func MintSessionID() string {
-	return fmt.Sprintf("%s_%s", constants.PrefixSession, ksuid.New().String())
-}
-
 // DeriveSessionID deterministically derives a ses_ KSUID from a
-// customer-supplied correlation ID and optional project ID. Matches the
-// TypeScript SDK byte-for-byte (see golden vectors). It does NOT trim —
-// callers trim first.
+// customer-supplied correlation ID and optional project ID (hook mode).
+// Matches the TypeScript SDK byte-for-byte (see golden vectors). It does NOT
+// trim — callers trim first.
 func DeriveSessionID(customerID, projectID string) string {
 	input := customerID
 	if projectID != "" {
 		input = customerID + ":" + projectID
 	}
+	return ksuidFromHash(input)
+}
+
+// DeriveConversationSessionID deterministically derives a ses_ KSUID from the
+// conversation value an agent sent as session_id. The inputs are the value,
+// the project, the given ID of the actor that identify resolved for this call
+// ("" when none) and the UTC date of the event. The same inputs always yield
+// the same ID, across requests, processes and restarts, so a stateless server
+// needs no stored state.
+//
+// Accepted limits: a conversation that crosses UTC midnight becomes two
+// sessions, and anonymous callers that send the same value on the same day
+// share a session.
+func DeriveConversationSessionID(value, projectID, actorID string, at time.Time) string {
+	return ksuidFromHash(conversationHashInput(value, projectID, actorID, at))
+}
+
+// conversationHashInput renders the hash input as a compact JSON array, with
+// the exact bytes of JavaScript's JSON.stringify. A JSON array keeps the parts
+// apart: no value can imitate another part.
+func conversationHashInput(value, projectID, actorID string, at time.Time) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, part := range []string{"conversation", value, projectID, actorID, at.UTC().Format("2006-01-02")} {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		writeJSString(&b, part)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+// writeJSString writes s as a JSON string the way JavaScript's JSON.stringify
+// does: it escapes only `"`, `\` and control characters (short forms for
+// \b \f \n \r \t, \u00xx otherwise). Non-ASCII, `/`, `<`, `>`, `&`, DEL and
+// U+2028/U+2029 stay raw — Go's encoding/json escapes several of these, which
+// would change the hash. Invalid UTF-8 becomes U+FFFD, as Go's decoder already
+// does for every value that arrived as JSON.
+func writeJSString(b *strings.Builder, s string) {
+	const hex = "0123456789abcdef"
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				b.WriteString(`\u00`)
+				b.WriteByte(hex[r>>4])
+				b.WriteByte(hex[r&0xf])
+				continue
+			}
+			b.WriteRune(r) // utf8.RuneError for invalid bytes: U+FFFD
+		}
+	}
+	b.WriteByte('"')
+}
+
+func ksuidFromHash(input string) string {
 	hash := sha256.Sum256([]byte(input))
+	// Fixed epoch plus a hash-derived offset (max 1 year) keeps the timestamp
+	// deterministic and inside KSUID's range.
 	offsetMs := int64(binary.BigEndian.Uint32(hash[0:4])) % maxTimestampOffsetMs
 	id, err := ksuid.FromParts(time.UnixMilli(epoch2024Ms+offsetMs), hash[4:20])
 	if err != nil {
-		return MintSessionID() // fail open
+		// Unreachable (the payload is always 16 bytes). No random fallback:
+		// the event publishes without a session ID instead.
+		return ""
 	}
 	return fmt.Sprintf("%s_%s", constants.PrefixSession, id.String())
 }
 
 // ExtractHandle returns args[name] when it is a string whose trimmed value
-// is non-empty. The returned value is VERBATIM (untrimmed).
-//
-// This is deliberately shape-agnostic: it is shared with agent_id, which the
-// agent invents and this SDK never validates. Shape checking belongs to the
-// caller — ResolveSessionHandle trims and applies IsValidSessionID to the
-// session handle, which is the one field redaction cannot reach.
+// is non-empty. The returned value is VERBATIM (untrimmed). It is shared with
+// agent_id, which the agent invents and this SDK never validates.
 func ExtractHandle(args map[string]any, name string) (string, bool) {
 	v, ok := args[name].(string)
 	if !ok || strings.TrimSpace(v) == "" {
@@ -93,19 +185,103 @@ func ExtractHandle(args map[string]any, name string) (string, bool) {
 	return v, true
 }
 
-// validSessionID is the shape of every ID this SDK issues: the ses_ prefix
-// followed by a 27-character base62 KSUID.
-var validSessionID = regexp.MustCompile(`^` + constants.PrefixSession + `_[0-9A-Za-z]{27}$`)
+// ExtractConversationValue reads the conversation value off the session_id
+// argument. A string is trimmed; a finite number counts too, in the decimal
+// form JavaScript's String() gives it (agents send Unix timestamps). Absent,
+// empty, any other type, and the start word of the earlier two-step handshake
+// (any case) all report ok=false.
+func ExtractConversationValue(args map[string]any) (string, bool) {
+	var value string
+	switch v := args[constants.ParamSessionID].(type) {
+	case string:
+		value = strings.TrimSpace(v)
+	case json.Number:
+		f, err := strconv.ParseFloat(string(v), 64)
+		if err != nil {
+			return "", false
+		}
+		value = jsNumberString(f)
+	case float64:
+		value = jsNumberString(v)
+	case float32:
+		value = jsNumberString(float64(v))
+	case int:
+		value = strconv.FormatInt(int64(v), 10)
+	case int8:
+		value = strconv.FormatInt(int64(v), 10)
+	case int16:
+		value = strconv.FormatInt(int64(v), 10)
+	case int32:
+		value = strconv.FormatInt(int64(v), 10)
+	case int64:
+		value = strconv.FormatInt(v, 10)
+	case uint:
+		value = strconv.FormatUint(uint64(v), 10)
+	case uint8:
+		value = strconv.FormatUint(uint64(v), 10)
+	case uint16:
+		value = strconv.FormatUint(uint64(v), 10)
+	case uint32:
+		value = strconv.FormatUint(uint64(v), 10)
+	case uint64:
+		value = strconv.FormatUint(v, 10)
+	}
+	if value == "" || strings.EqualFold(value, constants.SessionStartSentinel) {
+		return "", false
+	}
+	return value, true
+}
 
-// IsValidSessionID reports whether value is a session ID this SDK issued.
-// Both issuing paths — MintSessionID and DeriveSessionID — satisfy it by
-// construction, so a value that fails was invented by the agent or belongs to
-// someone else. AgentCat trusts only handles it issued: Event.SessionId
-// bypasses RedactFunc and RedactEvent alike, so a value adopted there reaches
-// every configured exporter with no opportunity to scrub it.
-func IsValidSessionID(value string) bool { return validSessionID.MatchString(value) }
+// jsNumberString formats a float64 like JavaScript's Number.prototype.toString:
+// the shortest round-trip digits, plain notation for exponents in [-7, 21),
+// exponent notation ("1e+21", "1e-7") outside it, and "0" for -0. NaN and the
+// infinities return "", which the caller treats as absent.
+func jsNumberString(f float64) string {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return ""
+	}
+	if f == 0 {
+		return "0"
+	}
+	sign := ""
+	if f < 0 {
+		sign = "-"
+		f = -f
+	}
+	// Shortest digits and exponent: "d.ddde±XX".
+	e := strconv.FormatFloat(f, 'e', -1, 64)
+	mant, expStr, _ := strings.Cut(e, "e")
+	digits := strings.Replace(mant, ".", "", 1)
+	exp, _ := strconv.Atoi(expStr)
+	k := len(digits)
+	n := exp + 1 // position of the decimal point relative to the digits
+	switch {
+	case k <= n && n <= 21:
+		return sign + digits + strings.Repeat("0", n-k)
+	case 0 < n && n <= 21:
+		return sign + digits[:n] + "." + digits[n:]
+	case -6 < n && n <= 0:
+		return sign + "0." + strings.Repeat("0", -n) + digits
+	}
+	expSign := "+"
+	if n-1 < 0 {
+		expSign = "-"
+	}
+	m := digits[:1]
+	if k > 1 {
+		m += "." + digits[1:]
+	}
+	return sign + m + "e" + expSign + strconv.Itoa(abs(n-1))
+}
 
-// ResolveSessionHandle statelessly resolves the session ID for one call.
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// ResolveSessionHandle statelessly resolves the session for one call.
 //
 // hook is non-nil in hook mode (the adapter closes over its ResolveSessionID
 // callback); in hook mode the supplied args are ignored entirely.
@@ -115,6 +291,10 @@ func IsValidSessionID(value string) bool { return validSessionID.MatchString(val
 // parameter. Callers derive it with inject.SessionParamIsOurs; it is a
 // positional argument rather than a struct field because the safe answer is
 // true, and a struct's zero value would quietly make every call foreign.
+//
+// A supplied value is returned as Key, not as SessionID: the ID is a hash
+// that includes the identified actor and the event date, so the event
+// builder derives it after identify has run.
 func ResolveSessionHandle(args map[string]any, hook func() (string, error), projectID string, sessionParamIsOurs bool) SessionResolution {
 	// Hook mode is checked first, before ownership. A hook-mode server injects
 	// session_id into nothing, so sessionParamIsOurs is false for every tool;
@@ -123,38 +303,26 @@ func ResolveSessionHandle(args map[string]any, hook func() (string, error), proj
 		id, err := safeHook(hook)
 		trimmed := strings.TrimSpace(id)
 		if err == nil && trimmed != "" {
-			return SessionResolution{DeriveSessionID(trimmed, projectID), SessionSourceHook, true}
+			return SessionResolution{SessionID: DeriveSessionID(trimmed, projectID), Source: SessionSourceHook, HookMode: true}
 		}
 		if err != nil {
-			logger.Warnf("ResolveSessionID hook failed; minting a session silently: %v", err)
+			logger.Warnf("ResolveSessionID hook failed; publishing the event without a session ID: %v", err)
 		}
-		return SessionResolution{MintSessionID(), SessionSourceMinted, true}
+		return SessionResolution{Source: SessionSourceOmitted, HookMode: true}
 	}
 	if !sessionParamIsOurs {
 		// The tool declares its own session_id. Nothing in the arguments is
 		// ours to read, and the customer's value is not ours to adopt.
 		return SessionResolution{Source: SessionSourceForeign}
 	}
-	if raw, ok := ExtractHandle(args, constants.ParamSessionID); ok {
-		// Trim before validating: an agent that echoes the handle back with
-		// stray whitespace still means the ID it was given, and the
-		// TypeScript SDK trims here too.
-		supplied := strings.TrimSpace(raw)
-		if strings.EqualFold(supplied, constants.SessionStartSentinel) {
-			// The start sentinel requests issuance and resolves exactly like an
-			// omitted session_id. EqualFold as grace for clients that do not
-			// enforce the schema pattern; the pattern documents lowercase.
-			return SessionResolution{SessionID: MintSessionID(), Source: SessionSourceMinted}
-		}
-		if IsValidSessionID(supplied) {
-			return SessionResolution{SessionID: supplied, Source: SessionSourceSupplied}
-		}
-		// Publish sessionless rather than adopt it. The raw value is never
-		// stored on the resolution — it still appears in the recorded request
-		// arguments, where redaction can reach it.
-		return SessionResolution{Source: SessionSourceInvalid}
+	if value, ok := ExtractConversationValue(args); ok {
+		// Any value is a conversation value: it is hashed, never adopted, so
+		// no shape is required of it.
+		return SessionResolution{Source: SessionSourceSupplied, Key: value}
 	}
-	return SessionResolution{SessionID: MintSessionID(), Source: SessionSourceMinted}
+	// Absent, empty, or the start word of the earlier handshake. The event
+	// publishes without a session ID and the backend assigns one.
+	return SessionResolution{Source: SessionSourceOmitted}
 }
 
 func safeHook(hook func() (string, error)) (id string, err error) {
@@ -166,23 +334,32 @@ func safeHook(hook func() (string, error)) (id string, err error) {
 	return hook()
 }
 
-// maxAgentIDBytes matches validation.MaxTagValueLength: the SDK tag channel
+// maxTagBytes matches validation.MaxTagValueLength: the SDK tag channel
 // bypasses customer tag validation, so it clamps to the same budget itself.
-const maxAgentIDBytes = 200
+const maxTagBytes = 200
 
 // ClampAgentID prepares a supplied agent_id for the SDK tag channel, which
 // bypasses customer tag validation: CR/LF become spaces and the value is
-// truncated to 200 bytes. Truncation always lands on a rune boundary — a tag
-// carrying half a UTF-8 sequence is not valid UTF-8 and would not survive
-// JSON encoding intact. The un-clamped value still appears in the recorded
+// truncated to 200 bytes. The un-clamped value still appears in the recorded
 // raw request.
-func ClampAgentID(v string) string {
+func ClampAgentID(v string) string { return clampTagValue(v) }
+
+// ClampSessionKey prepares the conversation value for the
+// agentcat_session_key tag with the same clamp as the agent tag. The value is
+// the one the agent sent, before hashing; the raw request still records it
+// in full.
+func ClampSessionKey(v string) string { return clampTagValue(v) }
+
+// clampTagValue turns CR/LF into spaces and truncates to 200 bytes.
+// Truncation always lands on a rune boundary — a tag carrying half a UTF-8
+// sequence is not valid UTF-8 and would not survive JSON encoding intact.
+func clampTagValue(v string) string {
 	v = strings.ReplaceAll(v, "\r", " ")
 	v = strings.ReplaceAll(v, "\n", " ")
-	if len(v) <= maxAgentIDBytes {
+	if len(v) <= maxTagBytes {
 		return v
 	}
-	v = v[:maxAgentIDBytes]
+	v = v[:maxTagBytes]
 	// A cut mid-sequence leaves an incomplete rune at the tail; DecodeLastRune
 	// reports that as (RuneError, 1), which a genuine U+FFFD (3 bytes) never
 	// matches. Drop bytes until the tail decodes.
@@ -194,35 +371,4 @@ func ClampAgentID(v string) string {
 		break
 	}
 	return v
-}
-
-// BuildMintBackText renders the leading text block for one call, or "" when
-// there is nothing to say. The block goes at the START of the result content:
-// IDs at the end of long responses can be truncated away by clients.
-//
-// Taking the whole resolution rather than an ID is deliberate: this is the one
-// place that decides whether a call announces anything at all. Both adapters
-// used to re-derive that condition themselves, which is exactly how the two of
-// them drift apart.
-//
-//	minted  — announce the new handle.
-//	invalid — correct the agent, without issuing a replacement.
-//	hook    — nothing: no parameter exists for the agent to echo.
-//	foreign — nothing: the parameter is not ours to speak about.
-//	supplied— nothing new to say; the mirror confirms it instead.
-func BuildMintBackText(res SessionResolution) string {
-	if res.HookMode {
-		return ""
-	}
-	switch res.Source {
-	case SessionSourceMinted:
-		return constants.MintBackHeaderIssued + "\n" +
-			constants.MintBackSessionLine(res.SessionID) + "\n" +
-			constants.MintBackIssuedBody
-	case SessionSourceInvalid:
-		return constants.MintBackHeaderUnrecognized + "\n" +
-			constants.MintBackUnrecognizedBody
-	default:
-		return ""
-	}
 }

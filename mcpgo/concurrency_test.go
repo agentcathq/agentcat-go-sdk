@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -113,7 +112,7 @@ func TestParallelCallsDoNotCrossAttribute(t *testing.T) {
 		payload, _ := args["payload"].(string)
 		i := mustAtoi(t, payload)
 
-		wantSession := sid(fmt.Sprintf("task%03d", i))
+		wantSession := derivedSession(evt, sid(fmt.Sprintf("task%03d", i)))
 		if got := evt.GetSessionId(); got != wantSession {
 			t.Errorf("event for payload=%s attributed to session %s, want %s", payload, got, wantSession)
 		}
@@ -138,10 +137,11 @@ func TestParallelCallsDoNotCrossAttribute(t *testing.T) {
 	}
 }
 
-// TestParallelCallsMintDistinctSessions pins the other half: calls that supply no
-// session_id each mint their own, and each caller's own wire response names the
-// session its event was attributed to. Minting shares no state between calls.
-func TestParallelCallsMintDistinctSessions(t *testing.T) {
+// TestParallelCallsWithoutSessionHaveNoSessionID pins the other half: calls
+// that supply no session_id publish with no session ID (the backend assigns
+// the session), and each caller's wire response is its own handler's result,
+// untouched. Nothing is shared between calls.
+func TestParallelCallsWithoutSessionHaveNoSessionID(t *testing.T) {
 	call, mock := newConcurrencyClient(t, nil)
 
 	firstTexts := make([]string, parallelCalls)
@@ -177,34 +177,18 @@ func TestParallelCallsMintDistinctSessions(t *testing.T) {
 	if len(events) != parallelCalls {
 		t.Fatalf("expected %d tool-call events, got %d", parallelCalls, len(events))
 	}
-
-	sessionByPayload := make(map[string]string, parallelCalls)
-	minted := make(map[string]bool, parallelCalls)
 	for _, evt := range events {
-		args, _ := evt.Parameters["arguments"].(map[string]any)
-		payload, _ := args["payload"].(string)
-		session := evt.GetSessionId()
-		if !strings.HasPrefix(session, "ses_") {
-			t.Errorf("call payload=%s got no minted session: %q", payload, session)
+		if evt.SessionId.Get() != nil {
+			t.Errorf("a call without session_id must publish without a session ID, got %q", evt.GetSessionId())
 		}
-		if minted[session] {
-			t.Errorf("session %s was minted for more than one call", session)
+		if evt.Tags == nil || (*evt.Tags)[agentcat.TagSessionSource] != "omitted" {
+			t.Errorf("session source must be omitted, got %v", evt.Tags)
 		}
-		minted[session] = true
-		sessionByPayload[payload] = session
 	}
-	if len(minted) != parallelCalls {
-		t.Errorf("expected %d distinct minted sessions, got %d", parallelCalls, len(minted))
-	}
-
 	for i, got := range firstTexts {
-		session, ok := sessionByPayload[strconv.Itoa(i)]
-		if !ok {
-			t.Errorf("no event for call %d", i)
-			continue
-		}
-		if want := mintBackFor(session); got != want {
-			t.Errorf("call %d got mint-back %q, want %q", i, got, want)
+		var echoed map[string]any
+		if err := json.Unmarshal([]byte(got), &echoed); err != nil || echoed["payload"] != strconv.Itoa(i) {
+			t.Errorf("call %d: first content block is not its own handler's result: %q", i, got)
 		}
 	}
 }

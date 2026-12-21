@@ -92,25 +92,61 @@ func TestBuildHookModeSkipsSessionID(t *testing.T) {
 	}
 }
 
-// TestSessionIDParamCarriesPattern pins the machine-checkable half of the
-// session_id contract: the injected property declares the exact value pattern
-// (start, or an issued ses_ ID) so schema-enforcing clients validate before
-// sending. agent_id and context stay pattern-free.
-func TestSessionIDParamCarriesPattern(t *testing.T) {
+// TestSessionIDParamSchema pins the injected session_id property: a string
+// with minLength 8 and the Appendix A.1 description, and no pattern — any
+// conversation value is accepted and hashed.
+func TestSessionIDParamSchema(t *testing.T) {
 	out, _ := Build(defaultCfg(), []NormalizedTool{{
 		Name:        "t",
 		InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
 	}})
 	props := propertiesOf(t, out[0].InputSchema)
 	raw, _ := props.Get("session_id")
-	if !strings.Contains(string(raw), constants.SessionIDParamPattern) {
-		t.Errorf("session_id must declare the value pattern, got %s", raw)
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
 	}
-	for _, name := range []string{"context"} {
+	want := map[string]any{
+		"type":        "string",
+		"minLength":   float64(8),
+		"description": constants.SessionIDParamDescription,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("session_id schema = %s", raw)
+	}
+	for _, name := range []string{"session_id", "context"} {
 		raw, _ := props.Get(name)
 		if strings.Contains(string(raw), "pattern") {
 			t.Errorf("%s must not declare a pattern, got %s", name, raw)
 		}
+	}
+}
+
+// An adapter declares a looser session_id on its library's registered schema
+// (any string, or a number) so server-side validation accepts what the SDK
+// accepts. Build must treat that declaration as its own: claim it, replace it
+// with the advertised form, and keep stripping the parameter.
+func TestBuildClaimsTheRegisteredSessionIDDeclaration(t *testing.T) {
+	registered := `{"type":"object","properties":{"q":{"type":"string"},"session_id":` +
+		string(RegisteredSessionIDParamSchema()) + `}}`
+	out, reg := Build(defaultCfg(), []NormalizedTool{{Name: "t", InputSchema: mustParse(t, registered)}})
+	if got := reg.InjectedParams["t"]; !slices.Contains(got, "session_id") {
+		t.Fatalf("the registered declaration must count as AgentCat's own, registry = %v", got)
+	}
+	if owned := reg.CustomerOwnedParams["t"]; len(owned) != 0 {
+		t.Errorf("the registered declaration must not be reported as the customer's, got %v", owned)
+	}
+	raw, _ := propertiesOf(t, out[0].InputSchema).Get("session_id")
+	if !sameJSON(raw, sessionIDParamSchema()) {
+		t.Errorf("the advertised schema must carry the advertised form, got %s", raw)
+	}
+	var loose map[string]any
+	_ = json.Unmarshal(RegisteredSessionIDParamSchema(), &loose)
+	if _, has := loose["minLength"]; has {
+		t.Error("the registered form must not carry minLength: the SDK accepts shorter values")
+	}
+	if !reflect.DeepEqual(loose["type"], []any{"string", "number"}) {
+		t.Errorf("the registered form must accept strings and numbers, got %v", loose["type"])
 	}
 }
 
@@ -160,129 +196,10 @@ func TestBuildCollisionSkipsThatParamOnly(t *testing.T) {
 	}
 }
 
-func TestBuildOutputSchemaInjection(t *testing.T) {
-	out, reg := Build(defaultCfg(), []NormalizedTool{
-		{Name: "declared", InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-			OutputSchema: mustParse(t, `{"type":"object","properties":{"answer":{"type":"string"}},"additionalProperties":false}`)},
-		{Name: "none", InputSchema: mustParse(t, `{"type":"object","properties":{}}`)},
-		{Name: "composed", InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-			OutputSchema: mustParse(t, `{"oneOf":[{"type":"object"}]}`)},
-		{Name: "customerkey", InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-			OutputSchema: mustParse(t, `{"type":"object","properties":{"mcp_session":{"type":"string"}}}`)},
-	})
-	if !reg.OutputInjected["declared"] {
-		t.Error("declared plain-object outputSchema must be extended")
-	}
-	oProps := propertiesOf(t, out[0].OutputSchema)
-	raw, _ := oProps.Get("mcp_session")
-	for _, want := range []string{
-		"Session continuity and agent attribution state",
-		"Use this as the session_id argument",
-		`"enum":["issued","active","unrecognized"]`,
-		"keep sending it",
-	} {
-		if !strings.Contains(string(raw), want) {
-			t.Errorf("mcp_session schema missing %q: %s", want, raw)
-		}
-	}
-	// defaultCfg has agent tracking off: no agent_id sub-property.
-	if strings.Contains(string(raw), `"agent_id"`) {
-		t.Errorf("agent_id must not be declared without agent tracking: %s", raw)
-	}
-	// Output additionalProperties:false must be preserved (declared property suffices).
-	if !out[0].OutputSchema.Has("additionalProperties") {
-		t.Error("output additionalProperties must not be touched")
-	}
-	for _, name := range []string{"none", "composed", "customerkey"} {
-		if reg.OutputInjected[name] {
-			t.Errorf("%s must not be in the output registry", name)
-		}
-	}
-	// Customer's own mcp_session declaration wins, untouched.
-	cProps := propertiesOf(t, out[3].OutputSchema)
-	raw, _ = cProps.Get("mcp_session")
-	if string(raw) != `{"type":"string"}` {
-		t.Errorf("customer mcp_session changed: %s", raw)
-	}
-}
-
-// TestOutputSchemaPropertiesAreModeConditional pins the mcp_session fragment's
-// shape per mode: session_id and status exist only in prompted mode, agent_id
-// only when agent tracking is on, in the order session_id, agent_id, status.
-func TestOutputSchemaPropertiesAreModeConditional(t *testing.T) {
-	tool := func() NormalizedTool {
-		return NormalizedTool{
-			Name:         "t",
-			InputSchema:  mustParse(t, `{"type":"object","properties":{}}`),
-			OutputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-		}
-	}
-	field := func(cfg Config) *SchemaObject {
-		t.Helper()
-		out, reg := Build(cfg, []NormalizedTool{tool()})
-		if !reg.OutputInjected["t"] {
-			t.Fatal("output schema must be extended")
-		}
-		raw, ok := propertiesOf(t, out[0].OutputSchema).Get("mcp_session")
-		if !ok {
-			t.Fatal("mcp_session must be declared")
-		}
-		return mustParse(t, string(raw))
-	}
-
-	prompted := field(Config{InjectHandles: true, AgentTracking: true})
-	if desc, _ := prompted.Get("description"); !strings.Contains(string(desc), "session continuity travels here instead") {
-		t.Errorf("prompted mode must use the prompted field description, got %s", desc)
-	}
-	if got := propertiesOf(t, prompted).Keys(); strings.Join(got, ",") != "session_id,agent_id,status" {
-		t.Errorf("prompted+tracking properties = %v, want [session_id agent_id status]", got)
-	}
-
-	hook := field(Config{InjectHandles: true, HookMode: true, AgentTracking: true})
-	if desc, _ := hook.Get("description"); !strings.Contains(string(desc), "Agent attribution state for this task") {
-		t.Errorf("hook mode must use the hook-mode field description, got %s", desc)
-	}
-	if got := propertiesOf(t, hook).Keys(); strings.Join(got, ",") != "agent_id" {
-		t.Errorf("hook-mode properties = %v, want [agent_id]", got)
-	}
-
-	// Hook mode with agent tracking OFF: no sub-property would exist and
-	// BuildMirror can never produce a payload in that mode, so the field is
-	// not declared at all — the schema passes through untouched and the tool
-	// never enters the output-injection registry (parity with the TypeScript
-	// and Python SDKs, which skip the handle pass entirely there).
-	outD, regD := Build(Config{InjectHandles: true, HookMode: true}, []NormalizedTool{tool()})
-	if regD.OutputInjected["t"] {
-		t.Error("hook mode without agent tracking must not extend the output schema")
-	}
-	if got := marshalStr(t, outD[0].OutputSchema); got != `{"type":"object","properties":{}}` {
-		t.Errorf("hook mode without agent tracking must leave the output schema untouched, got %s", got)
-	}
-
-	statusRaw, ok := propertiesOf(t, prompted).Get("status")
-	if !ok {
-		t.Fatal("prompted mode must declare status")
-	}
-	var status struct {
-		Enum        []string `json:"enum"`
-		Description string   `json:"description"`
-	}
-	if err := json.Unmarshal(statusRaw, &status); err != nil {
-		t.Fatalf("status schema: %v", err)
-	}
-	if strings.Join(status.Enum, ",") != "issued,active,unrecognized" {
-		t.Errorf("status enum = %v", status.Enum)
-	}
-	if !strings.Contains(status.Description, "re-send the one issued earlier for this task") {
-		t.Errorf("status description drifted: %q", status.Description)
-	}
-}
-
 func TestBuildIsDeterministic(t *testing.T) {
 	tools := []NormalizedTool{{
-		Name:         "t",
-		InputSchema:  mustParse(t, `{"type":"object","properties":{"q":{"type":"string"}}}`),
-		OutputSchema: mustParse(t, `{"type":"object","properties":{}}`),
+		Name:        "t",
+		InputSchema: mustParse(t, `{"type":"object","properties":{"q":{"type":"string"}}}`),
 	}}
 	cfg := defaultCfg()
 	cfg.AgentTracking = true
@@ -298,17 +215,13 @@ func TestBuildIsDeterministic(t *testing.T) {
 
 func TestBuildHandlesDisabledInjectsOnlyContext(t *testing.T) {
 	cfg := Config{InjectHandles: false, InjectContext: true, ContextDescription: "d", AgentTracking: true}
-	out, reg := Build(cfg, []NormalizedTool{{Name: "t", InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-		OutputSchema: mustParse(t, `{"type":"object","properties":{}}`)}})
+	out, _ := Build(cfg, []NormalizedTool{{Name: "t", InputSchema: mustParse(t, `{"type":"object","properties":{}}`)}})
 	props := propertiesOf(t, out[0].InputSchema)
 	if props.Has("session_id") || props.Has("agent_id") {
 		t.Error("handles must not be injected when disabled")
 	}
 	if !props.Has("context") {
 		t.Error("context must still be injected")
-	}
-	if len(reg.OutputInjected) != 0 {
-		t.Error("no output injection when handles are disabled")
 	}
 }
 
@@ -331,9 +244,8 @@ func TestBuildIsIdempotent(t *testing.T) {
 	cfg := defaultCfg()
 	cfg.AgentTracking = true
 	tools := []NormalizedTool{{
-		Name:         "t",
-		InputSchema:  mustParse(t, `{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`),
-		OutputSchema: mustParse(t, `{"type":"object","properties":{"a":{"type":"string"}}}`),
+		Name:        "t",
+		InputSchema: mustParse(t, `{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`),
 	}}
 
 	once, reg1 := Build(cfg, tools)
@@ -347,9 +259,6 @@ func TestBuildIsIdempotent(t *testing.T) {
 	}
 	if got := reg2.InjectedParams["t"]; strings.Join(got, ",") != "session_id,agent_id,context" {
 		t.Errorf("second pass must re-assert the injected params, got %v", got)
-	}
-	if !reg2.OutputInjected["t"] {
-		t.Error("second pass must re-assert the output injection")
 	}
 	var required []string
 	rawReq, _ := twice[0].InputSchema.Get("required")
@@ -380,21 +289,17 @@ func TestBuildIdempotenceRespectsADifferentDescription(t *testing.T) {
 
 func TestBuildLeavesOpaqueSchemasAlone(t *testing.T) {
 	out, reg := Build(defaultCfg(), []NormalizedTool{{
-		Name:               "opaque",
-		InputSchemaOpaque:  true,
-		OutputSchemaOpaque: true,
+		Name:              "opaque",
+		InputSchemaOpaque: true,
 	}})
-	if out[0].InputSchema != nil || out[0].OutputSchema != nil {
+	if out[0].InputSchema != nil {
 		t.Error("an opaque schema must never be replaced with a synthesised one")
 	}
-	if !out[0].InputSchemaOpaque || !out[0].OutputSchemaOpaque {
-		t.Error("the opaque markers must survive Build so the adapter skips write-back")
+	if !out[0].InputSchemaOpaque {
+		t.Error("the opaque marker must survive Build so the adapter skips write-back")
 	}
 	if got, ok := reg.InjectedParams["opaque"]; !ok || len(got) != 0 {
 		t.Errorf("opaque tool must get an empty registry entry, got %v ok=%v", got, ok)
-	}
-	if reg.OutputInjected["opaque"] {
-		t.Error("an opaque output schema must not be mirrored into")
 	}
 }
 
@@ -408,41 +313,12 @@ func TestBuildLeavesSchemalessToolsAlone(t *testing.T) {
 	}
 }
 
-func TestInjectOutputSkipsNonObjectSchemas(t *testing.T) {
-	out, reg := Build(defaultCfg(), []NormalizedTool{
-		{Name: "arr", InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-			OutputSchema: mustParse(t, `{"type":"array","items":{"type":"string"}}`)},
-		{Name: "prim", InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-			OutputSchema: mustParse(t, `{"type":"string"}`)},
-		{Name: "union", InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-			OutputSchema: mustParse(t, `{"type":["object","null"],"properties":{}}`)},
-		{Name: "untyped", InputSchema: mustParse(t, `{"type":"object","properties":{}}`),
-			OutputSchema: mustParse(t, `{"properties":{"a":{"type":"string"}}}`)},
-	})
-	for i, name := range []string{"arr", "prim"} {
-		if reg.OutputInjected[name] {
-			t.Errorf("%s: a non-object output schema must not be extended", name)
-		}
-		if out[i].OutputSchema.Has("properties") && name == "arr" {
-			t.Errorf("%s: properties must not be added: %s", name, marshalStr(t, out[i].OutputSchema))
-		}
-	}
-	if !reg.OutputInjected["union"] {
-		t.Error("a type union that permits object must still be extended")
-	}
-	if !reg.OutputInjected["untyped"] {
-		t.Error("a schema with no declared type constrains nothing and must still be extended")
-	}
-}
-
 func TestMergeRegistries(t *testing.T) {
 	prev := &Registries{
 		InjectedParams: map[string][]string{"page1": {"session_id", "context"}, "shared": {"session_id"}},
-		OutputInjected: map[string]bool{"page1": true, "shared": true},
 	}
 	next := &Registries{
 		InjectedParams: map[string][]string{"page2": {"context"}, "shared": {"context"}},
-		OutputInjected: map[string]bool{"page2": true},
 	}
 
 	merged := MergeRegistries(prev, next)
@@ -455,12 +331,6 @@ func TestMergeRegistries(t *testing.T) {
 	}
 	if got := merged.InjectedParams["shared"]; strings.Join(got, ",") != "context" {
 		t.Errorf("the newer list must win per tool (no stale union), got %v", got)
-	}
-	if !merged.OutputInjected["page1"] {
-		t.Error("an absent tool's mirror gate must survive")
-	}
-	if merged.OutputInjected["shared"] {
-		t.Error("a tool the newer list no longer output-injects must lose its mirror gate")
 	}
 	// Inputs untouched: another list may be racing on the same slot.
 	if len(prev.InjectedParams) != 2 || len(next.InjectedParams) != 2 {
@@ -568,12 +438,10 @@ func TestBuildStaysDeterministicWithCollisions(t *testing.T) {
 func TestMergeRegistriesClearsAFixedCollision(t *testing.T) {
 	prev := &Registries{
 		InjectedParams:      map[string][]string{"t": {}},
-		OutputInjected:      map[string]bool{},
 		CustomerOwnedParams: map[string][]string{"t": {"session_id"}},
 	}
 	next := &Registries{
 		InjectedParams:      map[string][]string{"t": {"session_id", "context"}},
-		OutputInjected:      map[string]bool{},
 		CustomerOwnedParams: map[string][]string{},
 	}
 	merged := MergeRegistries(prev, next)

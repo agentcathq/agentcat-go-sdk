@@ -3,9 +3,9 @@
 //
 // It installs a tools/list hook that injects session/agent handles and the
 // context parameter into advertised tool schemas, plus a tool handler
-// middleware that resolves handles statelessly on every tools/call, mints session
-// IDs back to the agent on the wire, and publishes one mcp:tools/call event
-// per call to AgentCat.
+// middleware that resolves handles statelessly on every tools/call and
+// publishes one mcp:tools/call event per call to AgentCat. Tool results reach
+// the client unchanged.
 package mcpgo
 
 import (
@@ -24,8 +24,18 @@ type (
 	CustomEventData  = agentcat.CustomEventData
 	ExporterConfig   = agentcat.ExporterConfig
 
+	// ToolSecurityScheme is one entry of a tool's `_meta.securitySchemes`;
+	// see Options.GetMoreToolsSecuritySchemes.
+	ToolSecurityScheme = agentcat.ToolSecurityScheme
+
 	// Event is the published event as the RedactEvent hook sees it.
 	Event = agentcat.Event
+)
+
+// Security scheme types for ToolSecurityScheme.Type.
+const (
+	SecuritySchemeNoAuth = agentcat.SecuritySchemeNoAuth
+	SecuritySchemeOAuth2 = agentcat.SecuritySchemeOAuth2
 )
 
 // MCPcatInstance is the former name of AgentCatInstance.
@@ -39,14 +49,24 @@ type Options struct {
 	// tool from being registered. By default (false) the tool is added.
 	DisableReportMissing bool
 
+	// GetMoreToolsSecuritySchemes is the `_meta.securitySchemes` that the
+	// get_more_tools tool declares: the sign-in and OAuth scopes a client
+	// needs before it calls the tool. Use the schemes
+	// of your least privileged tool, for example
+	// []ToolSecurityScheme{{Type: SecuritySchemeOAuth2, Scopes: []string{"read"}}},
+	// or {{Type: SecuritySchemeNoAuth}} when the tool needs no sign-in. When
+	// nil and all of your other tools declare the same `_meta.securitySchemes`,
+	// AgentCat copies them; otherwise get_more_tools declares none.
+	GetMoreToolsSecuritySchemes []ToolSecurityScheme
+
 	// DisableToolCallContext, when true, prevents the "context" parameter from
 	// being injected into existing tools. By default (false) it is added.
 	DisableToolCallContext bool
 
 	// DisableTracing, when true, prevents any events from being published to
 	// AgentCat and suppresses handle injection: no session_id or agent_id
-	// parameter is added to any tool and no mint-back is written to the wire,
-	// because there is nothing left to correlate. The "context" parameter and
+	// parameter is added to any tool, because there is nothing left to
+	// correlate. The "context" parameter and
 	// the get_more_tools tool still honor their own flags.
 	DisableTracing bool
 
@@ -74,9 +94,9 @@ type Options struct {
 	// the agent — you own session correlation. The returned string is
 	// deterministically derived (with the project ID) into a ses_ session ID,
 	// so the same value always maps to the same session across processes,
-	// restarts, and languages. Return "" or an error to mint a random session
-	// silently for that call. The hook runs on every tool call; keep it
-	// cheap.
+	// restarts, and languages. After "" or an error, the event has no session
+	// ID and AgentCat assigns the session. The hook runs on every tool call;
+	// keep it cheap.
 	ResolveSessionID func(ctx context.Context, request mcp.CallToolRequest) (string, error)
 
 	// Debug enables debug logging to ~/agentcat.log. When false, no logging occurs.
@@ -156,20 +176,19 @@ func DefaultOptions() *Options {
 // Track is idempotent per server: calling it twice on the same MCPServer
 // installs nothing the second time and the first call's configuration stands.
 //
-// Track also declares AgentCat's own properties on the REGISTERED schemas of
-// the tools it finds (and, on each tools/list, of any tool registered later).
-// mcp-go validates a call's arguments against the registered input schema
-// before any middleware can strip them, and a result against the registered
-// output schema after the middleware has decorated it, so a server running
-// WithInputSchemaValidation or WithOutputSchemaValidation would otherwise
-// reject the very calls and results AgentCat's advertised schemas ask for.
-// The declarations are optional properties only: `required` and
-// `additionalProperties` are left exactly as the customer set them.
+// Track also declares AgentCat's own parameters on the REGISTERED input
+// schemas of the tools it finds (and, on each tools/list, of any tool
+// registered later). mcp-go validates a call's arguments against the
+// registered input schema before any middleware can strip them, so a server
+// running WithInputSchemaValidation would otherwise reject the very calls
+// AgentCat's advertised schemas ask for. The declarations are optional
+// properties only: `required` and `additionalProperties` are left exactly as
+// the customer set them. Output schemas and tool results are never changed.
 //
 // Two visible consequences of that, neither of which changes tool behaviour:
-// a tool that gains a declaration carries it as RawInputSchema /
-// RawOutputSchema afterwards, so MCPServer.ListTools() reports it in the raw
-// form rather than the structured InputSchema / OutputSchema fields. And the
+// a tool that gains a declaration carries it as RawInputSchema afterwards, so
+// MCPServer.ListTools() reports it in the raw form rather than the structured
+// InputSchema field. And the
 // declaration is written directly onto the registered tool rather than
 // re-registered, so it never emits notifications/tools/list_changed — a
 // notification on every tools/list would drive any client that re-lists on it
@@ -210,8 +229,8 @@ func Track(mcpServer *server.MCPServer, projectID string, opts *Options) (func(c
 	}
 
 	// Track is idempotent per server: a second call must not install a second
-	// tool middleware, which would put two mint-back blocks on every wire
-	// response. The first Track's configuration stands.
+	// tool middleware, which would publish two events per call. The first
+	// Track's configuration stands.
 	if tracked := agentcat.GetInstance(mcpServer); tracked != nil {
 		agentcat.LogSetupComplete(tracked.ProjectID, tracked.Options)
 		return newShutdownFn(), nil
@@ -220,17 +239,18 @@ func Track(mcpServer *server.MCPServer, projectID string, opts *Options) (func(c
 	apiBaseURL := agentcat.ResolveAPIBaseURL(opts.APIBaseURL)
 
 	coreOpts := &agentcat.Options{
-		DisableReportMissing:       opts.DisableReportMissing,
-		DisableToolCallContext:     opts.DisableToolCallContext,
-		DisableTracing:             opts.DisableTracing,
-		CustomContextDescription:   opts.CustomContextDescription,
-		EnableAgentTracking:        opts.EnableAgentTracking,
-		Debug:                      opts.Debug,
-		RedactSensitiveInformation: opts.RedactSensitiveInformation,
-		RedactEvent:                opts.RedactEvent,
-		DisableDiagnostics:         opts.DisableDiagnostics,
-		APIBaseURL:                 apiBaseURL,
-		Exporters:                  opts.Exporters,
+		DisableReportMissing:        opts.DisableReportMissing,
+		GetMoreToolsSecuritySchemes: opts.GetMoreToolsSecuritySchemes,
+		DisableToolCallContext:      opts.DisableToolCallContext,
+		DisableTracing:              opts.DisableTracing,
+		CustomContextDescription:    opts.CustomContextDescription,
+		EnableAgentTracking:         opts.EnableAgentTracking,
+		Debug:                       opts.Debug,
+		RedactSensitiveInformation:  opts.RedactSensitiveInformation,
+		RedactEvent:                 opts.RedactEvent,
+		DisableDiagnostics:          opts.DisableDiagnostics,
+		APIBaseURL:                  apiBaseURL,
+		Exporters:                   opts.Exporters,
 	}
 
 	instance := &agentcat.AgentCatInstance{
@@ -304,10 +324,8 @@ func installTracking(
 	registerGetMoreToolsIfEnabled(mcpServer, instance.Options)
 
 	// mcp-go validates a call's arguments against the REGISTERED input schema
-	// before the middleware can strip them, and a result against the
-	// REGISTERED output schema after the middleware has decorated it — so
-	// both schemas have to declare AgentCat's properties before the first
-	// request arrives.
+	// before the middleware can strip them, so that schema has to declare
+	// AgentCat's properties before the first request arrives.
 	declareRegisteredSchemas(mcpServer, agentcat.BuildInjectConfig(instance.Options, opts.ResolveSessionID != nil))
 }
 

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -116,7 +115,7 @@ func rebuiltInstances(built *factoryServers) int {
 // TestFactoryTopologyRebuildOnDemand drives tools/call FIRST against a
 // Stateless factory server: the instance serving the call has never seen a
 // tools/list, so the SDK must rebuild its registries on the call path and still
-// strip, mint back, and record the raw request.
+// strip and record the raw request, and leave the result untouched.
 func TestFactoryTopologyRebuildOnDemand(t *testing.T) {
 	ts, mock, built := newFactoryServer(t, nil)
 	cs := connectHTTPClient(t, ts.URL)
@@ -139,14 +138,14 @@ func TestFactoryTopologyRebuildOnDemand(t *testing.T) {
 		t.Errorf("real argument lost in stripping: %v", echoed)
 	}
 
-	// (b) The wire result carries the mint-back for the session this call minted.
-	minted := evt.GetSessionId()
-	if !strings.HasPrefix(minted, "ses_") {
-		t.Fatalf("expected a minted ses_ session, got %q", minted)
+	// (b) The wire result is the handler's own, and the call without a
+	// session_id publishes no session ID.
+	assertNoSessionDecoration(t, res)
+	if len(res.Content) != 1 {
+		t.Errorf("the result must carry only the handler's own block, got %+v", res.Content)
 	}
-	if got := firstText(t, res); got != mintBackFor(minted) {
-		t.Errorf("mint-back missing or wrong on the rebuilt instance:\n got:  %q\n want: %q",
-			got, mintBackFor(minted))
+	if evt.SessionId.Get() != nil {
+		t.Errorf("a call without session_id must publish without a session ID, got %q", evt.GetSessionId())
 	}
 
 	// (c) The event records the RAW request, context included.
@@ -169,7 +168,7 @@ func TestFactoryTopologyRebuildOnDemand(t *testing.T) {
 
 // TestFactoryTopologySuppliedSessionRoundTrips pins that a supplied session_id
 // survives the real HTTP hop into a brand-new per-request instance: the event
-// is attributed to it and no fresh session is minted back.
+// is attributed to the session derived from it, and the result is untouched.
 func TestFactoryTopologySuppliedSessionRoundTrips(t *testing.T) {
 	ts, mock, _ := newFactoryServer(t, nil)
 	cs := connectHTTPClient(t, ts.URL)
@@ -179,39 +178,30 @@ func TestFactoryTopologySuppliedSessionRoundTrips(t *testing.T) {
 		"session_id": sid("factory_supplied"),
 	})
 
-	if evt.GetSessionId() != sid("factory_supplied") {
-		t.Errorf("supplied session must attribute the event, got %q", evt.GetSessionId())
+	if got, want := evt.GetSessionId(), derivedSession(evt, sid("factory_supplied")); got != want {
+		t.Errorf("supplied session must attribute the event, got %q, want %q", got, want)
 	}
 	if evt.Tags == nil || (*evt.Tags)[agentcat.TagSessionSource] != string(agentcat.SessionSourceSupplied) {
 		t.Errorf("session source tag = %v, want %q", evt.Tags, agentcat.SessionSourceSupplied)
 	}
-	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok && strings.Contains(tc.Text, "session_id issued") {
-			t.Error("a supplied session must never be re-minted back")
-		}
-	}
+	assertNoSessionDecoration(t, res)
 }
 
-// TestFactoryTopologyRebuildGatesTheMirror is the discriminating assertion for
-// the rebuild: the mirror gate FALLS OPEN when there are no registries
-// (ShouldMirror returns true for a nil registry), so a tool with no declared
-// output schema getting no mirror can only be explained by registries that were
-// actually rebuilt from the instance's own tool list.
-func TestFactoryTopologyRebuildGatesTheMirror(t *testing.T) {
+// TestFactoryTopologyStructuredResultsAreUntouched pins that a per-request
+// instance hands a structured result through unchanged.
+func TestFactoryTopologyStructuredResultsAreUntouched(t *testing.T) {
 	ts, mock, _ := newFactoryServer(t, nil)
 	cs := connectHTTPClient(t, ts.URL)
 
-	res, _ := callToolOn(t, cs, mock, "structured_only", map[string]any{})
+	res, _ := callToolOn(t, cs, mock, "structured_only", map[string]any{"session_id": sid("factory_structured")})
 
 	sc, ok := res.StructuredContent.(map[string]any)
 	if !ok {
 		t.Fatalf("structured content = %T, want map", res.StructuredContent)
 	}
-	if _, has := sc[agentcat.MCPSessionKey]; has {
-		t.Error("structured_only declares no output schema: the rebuilt registry must keep the mirror off")
-	}
-	if sc["ok"] != true {
-		t.Errorf("customer structured content lost: %v", sc)
+	assertNoSessionDecoration(t, res)
+	if len(sc) != 1 || sc["ok"] != true {
+		t.Errorf("customer structured content changed: %v", sc)
 	}
 }
 
@@ -244,8 +234,8 @@ func TestFactoryTopologyPublishesOneEventPerCall(t *testing.T) {
 		if e.EventType == nil || *e.EventType != "mcp:tools/call" {
 			t.Errorf("unexpected event type %v — v2 publishes only tool calls", e.EventType)
 		}
-		if e.GetSessionId() != sid("factory_loop") {
-			t.Errorf("event attributed to %q, want ses_factory_loop", e.GetSessionId())
+		if want := derivedSession(e, sid("factory_loop")); e.GetSessionId() != want {
+			t.Errorf("event attributed to %q, want %q", e.GetSessionId(), want)
 		}
 	}
 	// Stateless mode builds a server per HTTP request, so the factory ran at
@@ -261,8 +251,6 @@ func decodeEchoedArgs(t *testing.T, res *mcp.CallToolResult) map[string]any {
 	if len(res.Content) == 0 {
 		t.Fatal("echo_args returned no content")
 	}
-	// The customer's own text is the LAST block (a mint-back, when present,
-	// is prepended as the first).
 	tc, ok := res.Content[len(res.Content)-1].(*mcp.TextContent)
 	if !ok {
 		t.Fatalf("echo content = %T, want *mcp.TextContent", res.Content[len(res.Content)-1])

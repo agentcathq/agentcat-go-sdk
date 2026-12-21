@@ -12,16 +12,18 @@ import (
 // API newer than the declared floor (v0.45.0). Everything else compiles
 // against the floor unconditionally.
 //
-// Two fields arrived in mcp-go v0.56.0 to stop large integers losing precision
-// through a float64 round trip: CallToolParams.RawArguments and
-// CallToolResult.RawStructuredContent. Both preserve the original wire bytes
-// and both WIN over their decoded counterpart at marshal time.
+// CallToolParams.RawArguments arrived in mcp-go v0.56.0 to stop large
+// integers losing precision through a float64 round trip. It preserves the
+// original wire bytes and WINS over the decoded Arguments at marshal time.
 //
-// On v0.45.0-v0.55.x neither exists, and the decoded field is the sole source
-// of truth. That makes every shim here a no-op on those versions rather than a
+// On v0.45.0-v0.55.x it does not exist, and the decoded field is the sole
+// source of truth. That makes the shim a no-op on those versions rather than a
 // degradation: there are no preserved bytes to read, and none to invalidate.
 // The only thing genuinely lost is the >2^53 precision guarantee, which is
 // upstream's own behavior on versions that predate the fix.
+//
+// Tool.Title (the top-level display name) arrived in v0.54.0. Before that a
+// tool carries only the annotation title, so setToolTitle does nothing there.
 //
 // Absence is detected once per process, not per call. compat_test.go pins that
 // detection against the pinned version, so an upstream rename fails a test
@@ -69,48 +71,27 @@ func setRawArguments(params *mcp.CallToolParams, raw json.RawMessage) {
 	field.Set(reflect.ValueOf(raw))
 }
 
-// rawStructuredField locates CallToolResult.RawStructuredContent once. Invalid
-// when the field does not exist (< v0.56.0).
-var rawStructuredField = sync.OnceValue(func() (idx []int) {
-	f, ok := reflect.TypeOf(mcp.CallToolResult{}).FieldByName("RawStructuredContent")
-	if !ok || f.Type != reflect.TypeOf(json.RawMessage(nil)) {
+// toolTitleField locates Tool.Title once. Invalid when the field does not
+// exist (< v0.54.0).
+var toolTitleField = sync.OnceValue(func() (idx []int) {
+	f, ok := reflect.TypeOf(mcp.Tool{}).FieldByName("Title")
+	if !ok || f.Type.Kind() != reflect.String {
 		return nil
 	}
 	return f.Index
 })
 
-// rawStructuredBytes returns the result's preserved structuredContent bytes,
-// or nil when this version does not preserve them. Callers fall back to
-// StructuredContent, which is the only source of truth on those versions.
-func rawStructuredBytes(res *mcp.CallToolResult) json.RawMessage {
-	idx := rawStructuredField()
-	if idx == nil || res == nil {
-		return nil
-	}
-	field := reflect.ValueOf(res).Elem().FieldByIndex(idx)
-	if !field.CanInterface() {
-		return nil
-	}
-	raw, _ := field.Interface().(json.RawMessage)
-	return raw
-}
-
-// clearRawStructuredContent invalidates the preserved bytes after a caller has
-// edited StructuredContent, or does nothing when this version has no such
-// field.
-//
-// From v0.56.0 CallToolResult.MarshalJSON emits the preserved bytes verbatim
-// whenever they are non-empty and ignores StructuredContent entirely, so an
-// edit that does not clear them never reaches the client. Before v0.56.0 there
-// is nothing to win over the edit.
-func clearRawStructuredContent(res *mcp.CallToolResult) {
-	idx := rawStructuredField()
-	if idx == nil || res == nil {
+// setToolTitle sets a tool's top-level title, or does nothing on an mcp-go
+// version that has no such field (the annotation title still names the tool
+// there, which is the display fallback the spec prescribes).
+func setToolTitle(tool *mcp.Tool, title string) {
+	idx := toolTitleField()
+	if idx == nil || tool == nil {
 		return
 	}
-	field := reflect.ValueOf(res).Elem().FieldByIndex(idx)
+	field := reflect.ValueOf(tool).Elem().FieldByIndex(idx)
 	if !field.CanSet() {
 		return
 	}
-	field.SetZero()
+	field.SetString(title)
 }
